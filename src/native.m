@@ -5,8 +5,9 @@
 #import "bridge.h"
 
 static const NSInteger kTopProcessCount = 8;
-static const CGFloat kRamPopoverWidth = 290.0;
-static const CGFloat kRamContentWidth = 262.0;
+static const CGFloat kPopoverWidth = 304.0;
+static const CGFloat kPopoverContentWidth = 280.0;
+static const CGFloat kCardInnerWidth = 256.0;
 
 static NSArray<NSString *> *Intervals(void) { return @[@"1", @"2", @"3", @"5", @"10"]; }
 static NSArray<NSString *> *Durations(void) { return @[@"1 minute", @"5 minutes", @"15 minutes"]; }
@@ -35,8 +36,13 @@ static NSString *FormatBytes(uint64_t bytes) {
     return [NSString stringWithFormat:@"%.0f KB", (double)bytes / 1024.0];
 }
 
+// MARK: - Design Tokens
+
 static NSColor *ColorApp(void) {
     return [NSColor colorWithSRGBRed:0.06 green:0.53 blue:1.00 alpha:1.0];
+}
+static NSColor *ColorCyan(void) {
+    return [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:1.0];
 }
 static NSColor *ColorWired(void) {
     return [NSColor colorWithSRGBRed:1.00 green:0.58 blue:0.15 alpha:1.0];
@@ -44,60 +50,150 @@ static NSColor *ColorWired(void) {
 static NSColor *ColorCompressed(void) {
     return [NSColor colorWithSRGBRed:0.98 green:0.22 blue:0.39 alpha:1.0];
 }
+static NSColor *ColorGreen(void) {
+    return [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+}
+static NSColor *ColorYellow(void) {
+    return [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
+}
 static NSColor *ColorFree(void) {
-    return [NSColor colorWithSRGBRed:0.38 green:0.38 blue:0.41 alpha:1.0];
+    return [NSColor colorWithWhite:1.0 alpha:0.16];
 }
-static NSColor *ColorDarkBg(void) {
-    return [NSColor colorWithSRGBRed:0.173 green:0.173 blue:0.188 alpha:1.0];
+static NSColor *ColorCardFill(void) {
+    return [NSColor colorWithWhite:1.0 alpha:0.055];
 }
-static NSColor *ColorChartBg(void) {
-    return [NSColor colorWithSRGBRed:0.145 green:0.145 blue:0.160 alpha:1.0];
+static NSColor *ColorCardBorder(void) {
+    return [NSColor colorWithWhite:1.0 alpha:0.11];
+}
+static NSColor *ColorDivider(void) {
+    return [NSColor colorWithWhite:1.0 alpha:0.08];
 }
 static NSColor *ColorMutedText(void) {
-    return [NSColor colorWithSRGBRed:0.58 green:0.58 blue:0.62 alpha:1.0];
+    return [NSColor colorWithWhite:1.0 alpha:0.54];
+}
+static NSColor *ColorSecondaryText(void) {
+    return [NSColor colorWithWhite:1.0 alpha:0.82];
 }
 
-// MARK: - CPU Line Graph (kept for CPU popover)
+// MARK: - Glass Card Container
 
-@interface MSGraph : NSView
-@property void *engine;
-@property BOOL cpu;
-@property double duration;
+@interface MSGlassCard : NSView
+@property CGFloat cornerRadius;
 @end
 
-@implementation MSGraph
+@implementation MSGlassCard
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) _cornerRadius = 10.0;
+    return self;
+}
 - (void)drawRect:(NSRect)dirty {
     [super drawRect:dirty];
-    NSRect graph = NSInsetRect(self.bounds, 1, 2);
-    [[NSColor separatorColor] setStroke];
-    [NSBezierPath strokeRect:graph];
-    MSPoint points[902];
-    size_t count = ms_history(self.engine, self.cpu, points, 902);
-    double start = NSProcessInfo.processInfo.systemUptime - self.duration;
-    NSBezierPath *path = [NSBezierPath bezierPath];
-    BOOL connected = NO;
-    for (size_t i = 0; i < count; i++) {
-        MSPoint point = points[i];
-        if (point.time < start || !isfinite(point.value)) {
-            connected = NO;
-            continue;
-        }
-        NSPoint p = NSMakePoint(NSMinX(graph) + MIN(1, (point.time - start) / self.duration) * NSWidth(graph),
-                                NSMinY(graph) + point.value / 100 * NSHeight(graph));
-        if (connected) [path lineToPoint:p];
-        else [path moveToPoint:p];
-        connected = YES;
-    }
-    [(self.cpu ? NSColor.systemBlueColor : NSColor.systemTealColor) setStroke];
-    path.lineWidth = 1.5;
-    [path stroke];
+    NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:self.cornerRadius yRadius:self.cornerRadius];
+    [ColorCardFill() setFill];
+    [p fill];
+    [ColorCardBorder() setStroke];
+    p.lineWidth = 1.0;
+    [p stroke];
 }
 @end
 
-// MARK: - RAM Area Graph
+// MARK: - Hover Icon Button
+
+@interface MSHoverButton : NSButton
+@property BOOL hovered;
+@end
+
+@implementation MSHoverButton
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                      options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                        owner:self
+                                                     userInfo:nil];
+    [self addTrackingArea:ta];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    self.contentTintColor = NSColor.whiteColor;
+    self.needsDisplay = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    self.contentTintColor = ColorMutedText();
+    self.needsDisplay = YES;
+}
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+}
+- (void)drawRect:(NSRect)dirty {
+    if (self.hovered) {
+        NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:6 yRadius:6];
+        [[NSColor colorWithWhite:1.0 alpha:0.12] setFill];
+        [bg fill];
+    }
+    [super drawRect:dirty];
+}
+@end
+
+// MARK: - Interactive Process Row View
+
+@interface MSProcessRowView : NSView
+@property int32_t pid;
+@property (copy) NSString *processName;
+@property (weak) id clickTarget;
+@property SEL clickAction;
+@property BOOL hovered;
+@end
+
+@implementation MSProcessRowView
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                      options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                        owner:self
+                                                     userInfo:nil];
+    [self addTrackingArea:ta];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    self.needsDisplay = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    self.needsDisplay = YES;
+}
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+}
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSPointInRect(loc, self.bounds) && self.clickTarget && self.clickAction) {
+        [NSApp sendAction:self.clickAction to:self.clickTarget from:self];
+    }
+}
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    if (self.hovered) {
+        NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:5 yRadius:5];
+        [[NSColor colorWithWhite:1.0 alpha:0.09] setFill];
+        [bg fill];
+    }
+}
+@end
+
+// MARK: - Gradient Area History Graph (Shared by CPU & RAM)
 
 @interface MSAreaGraph : NSView
 @property void *engine;
+@property BOOL cpu;
 @property double duration;
 @end
 
@@ -105,19 +201,34 @@ static NSColor *ColorMutedText(void) {
 - (void)drawRect:(NSRect)dirty {
     [super drawRect:dirty];
     NSRect bounds = self.bounds;
-    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:6 yRadius:6];
+    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:7 yRadius:7];
     [NSGraphicsContext saveGraphicsState];
     [clip addClip];
-    [ColorChartBg() setFill];
+
+    [[NSColor colorWithWhite:0.0 alpha:0.24] setFill];
     NSRectFill(bounds);
 
+    // Subtle dashed horizontal gridlines at 25%, 50%, 75%
+    CGFloat dash[2] = {2.0, 3.0};
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
+    for (int g = 1; g <= 3; g++) {
+        CGFloat y = floor(NSHeight(bounds) * (CGFloat)g / 4.0) + 0.5;
+        NSBezierPath *grid = [NSBezierPath bezierPath];
+        [grid setLineDash:dash count:2 phase:0];
+        grid.lineWidth = 1.0;
+        [grid moveToPoint:NSMakePoint(0, y)];
+        [grid lineToPoint:NSMakePoint(NSWidth(bounds), y)];
+        [grid stroke];
+    }
+
     MSPoint points[902];
-    size_t count = ms_history(self.engine, false, points, 902);
+    size_t count = ms_history(self.engine, self.cpu, points, 902);
     double now = NSProcessInfo.processInfo.systemUptime;
     double start = now - self.duration;
 
-    NSColor *fillColor = [NSColor colorWithSRGBRed:0.06 green:0.46 blue:0.93 alpha:1.0];
-    NSColor *strokeColor = [NSColor colorWithSRGBRed:0.15 green:0.58 blue:1.00 alpha:1.0];
+    NSColor *accent = self.cpu ? ColorCyan() : ColorApp();
+    NSGradient *grad = [[NSGradient alloc] initWithStartingColor:[accent colorWithAlphaComponent:0.52]
+                                                     endingColor:[accent colorWithAlphaComponent:0.04]];
 
     size_t i = 0;
     while (i < count) {
@@ -138,7 +249,7 @@ static NSColor *ColorMutedText(void) {
             if (pct < 0.0) pct = 0.0;
             if (pct > 100.0) pct = 100.0;
             CGFloat x = (CGFloat)(frac * NSWidth(bounds));
-            CGFloat y = (CGFloat)(pct / 100.0 * NSHeight(bounds));
+            CGFloat y = (CGFloat)(pct / 100.0 * (NSHeight(bounds) - 2.0)) + 1.0;
             NSPoint p = NSMakePoint(x, y);
             if (!started) {
                 firstX = x;
@@ -164,13 +275,19 @@ static NSColor *ColorMutedText(void) {
                 [area lineToPoint:NSMakePoint(lastX, 0)];
             }
             [area closePath];
-            [fillColor setFill];
-            [area fill];
-            [strokeColor setStroke];
-            line.lineWidth = 1.0;
+            [grad drawInBezierPath:area angle:-90.0];
+            [accent setStroke];
+            line.lineWidth = 1.5;
+            line.lineJoinStyle = NSLineJoinStyleRound;
             [line stroke];
         }
     }
+
+    // Inner subtle border
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
+    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:7 yRadius:7];
+    border.lineWidth = 1.0;
+    [border stroke];
 
     [NSGraphicsContext restoreGraphicsState];
 }
@@ -186,61 +303,52 @@ static NSColor *ColorMutedText(void) {
 - (void)drawRect:(NSRect)dirty {
     [super drawRect:dirty];
     NSRect b = self.bounds;
-    CGFloat radius = 33.0;
+    CGFloat radius = 32.0;
     CGFloat lineWidth = 7.0;
     NSPoint center = NSMakePoint(NSMidX(b), 28.0);
 
-    NSColor *green = [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
-    NSColor *yellow = [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
-    NSColor *red = [NSColor colorWithSRGBRed:1.00 green:0.27 blue:0.23 alpha:1.0];
-
-    // Three 60-degree arc segments: 180->120 (green), 120->60 (yellow), 60->0 (red)
     NSBezierPath *gArc = [NSBezierPath bezierPath];
     [gArc appendBezierPathWithArcWithCenter:center radius:radius startAngle:180.0 endAngle:120.0 clockwise:YES];
     gArc.lineWidth = lineWidth;
     gArc.lineCapStyle = NSLineCapStyleRound;
-    [green setStroke];
+    [ColorGreen() setStroke];
     [gArc stroke];
 
     NSBezierPath *rArc = [NSBezierPath bezierPath];
     [rArc appendBezierPathWithArcWithCenter:center radius:radius startAngle:60.0 endAngle:0.0 clockwise:YES];
     rArc.lineWidth = lineWidth;
     rArc.lineCapStyle = NSLineCapStyleRound;
-    [red setStroke];
+    [ColorCompressed() setStroke];
     [rArc stroke];
 
     NSBezierPath *yArc = [NSBezierPath bezierPath];
     [yArc appendBezierPathWithArcWithCenter:center radius:radius startAngle:122.0 endAngle:58.0 clockwise:YES];
     yArc.lineWidth = lineWidth;
     yArc.lineCapStyle = NSLineCapStyleButt;
-    [yellow setStroke];
+    [ColorYellow() setStroke];
     [yArc stroke];
 
-    // Needle angle in degrees (180 = left, 90 = up, 0 = right)
     CGFloat angleDeg = 150.0;
     NSString *label = @"Normal";
+    NSColor *labelColor = ColorGreen();
     switch (self.pressureState) {
-        case DISPATCH_MEMORYPRESSURE_NORMAL:
-            angleDeg = 150.0;
-            label = @"Normal";
-            break;
         case DISPATCH_MEMORYPRESSURE_WARN:
             angleDeg = 90.0;
             label = @"Warning";
+            labelColor = ColorYellow();
             break;
         case DISPATCH_MEMORYPRESSURE_CRITICAL:
             angleDeg = 30.0;
             label = @"Critical";
+            labelColor = ColorCompressed();
             break;
         default:
-            angleDeg = 150.0;
-            label = @"Normal";
             break;
     }
 
     CGFloat rad = angleDeg * (CGFloat)M_PI / 180.0;
     CGFloat perp = rad + (CGFloat)M_PI_2;
-    CGFloat needleLen = radius - 6.0;
+    CGFloat needleLen = radius - 5.5;
     CGFloat baseHalf = 2.6;
     NSPoint tip = NSMakePoint(center.x + cos(rad) * needleLen, center.y + sin(rad) * needleLen);
     NSPoint baseL = NSMakePoint(center.x + cos(perp) * baseHalf, center.y + sin(perp) * baseHalf);
@@ -258,22 +366,25 @@ static NSColor *ColorMutedText(void) {
     [hub fill];
 
     NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: NSColor.whiteColor,
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: labelColor,
     };
     NSSize textSize = [label sizeWithAttributes:attrs];
     [label drawAtPoint:NSMakePoint(NSMidX(b) - textSize.width / 2.0, 4.0) withAttributes:attrs];
 }
 @end
 
-// MARK: - Segmented Donut Ring Gauge
+// MARK: - Segmented Donut Ring Gauge (Shared by CPU & RAM)
 
 @interface MSDonutGauge : NSView
-@property double appRatio;
-@property double wiredRatio;
-@property double compressedRatio;
-@property double freeRatio;
+@property double seg1Ratio;
+@property double seg2Ratio;
+@property double seg3Ratio;
+@property NSColor *seg1Color;
+@property NSColor *seg2Color;
+@property NSColor *seg3Color;
 @property NSString *centerText;
+@property NSString *subText;
 @end
 
 @implementation MSDonutGauge
@@ -284,15 +395,18 @@ static NSColor *ColorMutedText(void) {
     CGFloat radius = MIN(NSWidth(b), NSHeight(b)) / 2.0 - lineWidth / 2.0 - 2.0;
     NSPoint center = NSMakePoint(NSMidX(b), NSMidY(b));
 
-    // Base gray track
     NSBezierPath *track = [NSBezierPath bezierPath];
     [track appendBezierPathWithArcWithCenter:center radius:radius startAngle:0 endAngle:360 clockwise:NO];
     track.lineWidth = lineWidth;
     [ColorFree() setStroke];
     [track stroke];
 
-    double ratios[3] = {self.appRatio, self.wiredRatio, self.compressedRatio};
-    NSColor *colors[3] = {ColorApp(), ColorWired(), ColorCompressed()};
+    double ratios[3] = {self.seg1Ratio, self.seg2Ratio, self.seg3Ratio};
+    NSColor *colors[3] = {
+        self.seg1Color ?: ColorApp(),
+        self.seg2Color ?: ColorWired(),
+        self.seg3Color ?: ColorCompressed(),
+    };
     CGFloat angle = 90.0;
     for (int i = 0; i < 3; i++) {
         double r = ratios[i];
@@ -310,11 +424,21 @@ static NSColor *ColorMutedText(void) {
 
     NSString *text = self.centerText ?: @"—";
     NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightMedium],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: NSColor.whiteColor,
     };
     NSSize textSize = [text sizeWithAttributes:attrs];
-    [text drawAtPoint:NSMakePoint(center.x - textSize.width / 2.0, center.y - textSize.height / 2.0) withAttributes:attrs];
+    CGFloat yOffset = self.subText.length ? 5.0 : 0.0;
+    [text drawAtPoint:NSMakePoint(center.x - textSize.width / 2.0, center.y - textSize.height / 2.0 + yOffset) withAttributes:attrs];
+
+    if (self.subText.length) {
+        NSDictionary *subAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: ColorMutedText(),
+        };
+        NSSize subSize = [self.subText sizeWithAttributes:subAttrs];
+        [self.subText drawAtPoint:NSMakePoint(center.x - subSize.width / 2.0, center.y - textSize.height / 2.0 - 7.0) withAttributes:subAttrs];
+    }
 }
 @end
 
@@ -355,6 +479,32 @@ static NSColor *ColorMutedText(void) {
 }
 @end
 
+// MARK: - Core Mini Progress Bar
+
+@interface MSCoreBar : NSView
+@property double percent; // 0..100
+@end
+
+@implementation MSCoreBar
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    NSRect b = self.bounds;
+    CGFloat r = NSHeight(b) / 2.0;
+    NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:b xRadius:r yRadius:r];
+    [ColorFree() setFill];
+    [track fill];
+
+    double clamped = fmax(0.0, fmin(100.0, isfinite(self.percent) ? self.percent : 0.0));
+    CGFloat fillW = (CGFloat)(clamped / 100.0 * NSWidth(b));
+    if (fillW > 1.0) {
+        NSColor *fillColor = clamped >= 80.0 ? ColorCompressed() : (clamped >= 50.0 ? ColorWired() : ColorCyan());
+        NSBezierPath *fill = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0, 0, fillW, NSHeight(b)) xRadius:r yRadius:r];
+        [fillColor setFill];
+        [fill fill];
+    }
+}
+@end
+
 // MARK: - Color Dot View
 
 @interface MSColorDot : NSView
@@ -367,18 +517,6 @@ static NSColor *ColorMutedText(void) {
     NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:2.5 yRadius:2.5];
     [self.dotColor setFill];
     [p fill];
-}
-@end
-
-// MARK: - Dark Background View
-
-@interface MSDarkCanvas : NSView
-@end
-
-@implementation MSDarkCanvas
-- (void)drawRect:(NSRect)dirty {
-    [ColorDarkBg() setFill];
-    NSRectFill(dirty);
 }
 @end
 
@@ -399,14 +537,23 @@ static NSColor *ColorMutedText(void) {
     NSUserDefaults *_prefs;
 
     // CPU popover views
-    NSStackView *_coreRows;
-    NSTextField *_cpu;
-    MSGraph *_cpuGraph;
+    MSDonutGauge *_cpuDonut;
+    NSTextField *_cpuUserValue;
+    NSTextField *_cpuSystemValue;
+    NSTextField *_cpuIdleValue;
+    NSTextField *_cpuCoresMeta;
+    NSView *_cpuHistorySection;
+    MSAreaGraph *_cpuHistoryGraph;
+    NSView *_coresSection;
+    NSStackView *_coreGridRows;
+    NSScrollView *_coreScroll;
+    NSMutableArray<MSCoreBar *> *_coreBars;
+    NSMutableArray<NSTextField *> *_corePcts;
 
     // RAM popover views
     MSPressureGauge *_pressureGauge;
-    MSDonutGauge *_donutGauge;
-    NSView *_historySection;
+    MSDonutGauge *_ramDonut;
+    NSView *_ramHistorySection;
     MSAreaGraph *_ramHistoryGraph;
     NSTextField *_usedValue;
     MSSegmentedBar *_usageBar;
@@ -416,7 +563,7 @@ static NSColor *ColorMutedText(void) {
     NSTextField *_freeValue;
     NSView *_swapRow;
     NSTextField *_swapValue;
-    NSMutableArray<NSView *> *_processRowViews;
+    NSMutableArray<MSProcessRowView *> *_processRowViews;
     NSMutableArray<NSImageView *> *_processIcons;
     NSMutableArray<NSTextField *> *_processNames;
     NSMutableArray<NSTextField *> *_processUsages;
@@ -426,7 +573,7 @@ static NSColor *ColorMutedText(void) {
     NSInteger _processCount;
 
     // Settings views
-    NSButton *_login;
+    NSSwitch *_login;
     NSTextField *_loginMessage;
     NSMutableDictionary<NSString *, NSControl *> *_controls;
 
@@ -507,14 +654,11 @@ static NSColor *ColorMutedText(void) {
     if (!showCpu) [self removeStatusItem:&_cpuStatus];
     if (!showRam) [self removeStatusItem:&_ramStatus];
 
-    // NSStatusBar inserts new items to the left of existing ones.
     if (showCpu && showRam) {
         if (order == 0) {
-            // CPU first (left), RAM second (right): create RAM first, then CPU.
             if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
             if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
         } else {
-            // Memory first (left), CPU second (right): create CPU first, then RAM.
             if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
             if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
         }
@@ -679,44 +823,57 @@ static NSColor *ColorMutedText(void) {
     }
 }
 
-// MARK: - Shared UI Helpers
+// MARK: - Shared Glass UI Builders
 
-- (NSStackView *)stack {
+- (NSStackView *)stackWithSpacing:(CGFloat)spacing {
     NSStackView *stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 5;
+    stack.spacing = spacing;
     return stack;
 }
 
-- (void)addHeading:(NSString *)title to:(NSStackView *)stack {
-    NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    [stack addArrangedSubview:label];
+- (NSVisualEffectView *)makeGlassCanvasWithMaterial:(NSVisualEffectMaterial)material {
+    NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+    fx.material = material;
+    fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    fx.state = NSVisualEffectStateActive;
+    fx.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    fx.translatesAutoresizingMaskIntoConstraints = NO;
+    return fx;
 }
 
-- (NSTextField *)detailIn:(NSStackView *)stack {
-    NSTextField *field = [NSTextField labelWithString:@""];
-    field.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
-    field.textColor = NSColor.secondaryLabelColor;
-    field.maximumNumberOfLines = 0;
-    [stack addArrangedSubview:field];
-    return field;
+- (MSGlassCard *)wrapInCard:(NSView *)content padding:(NSEdgeInsets)insets width:(CGFloat)width {
+    MSGlassCard *card = [[MSGlassCard alloc] initWithFrame:NSZeroRect];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.widthAnchor constraintEqualToConstant:width],
+        [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:insets.left],
+        [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-insets.right],
+        [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:insets.top],
+        [content.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-insets.bottom],
+    ]];
+    return card;
 }
 
 - (NSButton *)headerIconButton:(NSString *)symbol tooltip:(NSString *)tooltip action:(SEL)action {
     NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tooltip];
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.5 weight:NSFontWeightMedium];
     img = [img imageWithSymbolConfiguration:cfg];
-    NSButton *btn = [NSButton buttonWithImage:img target:self action:action];
+    MSHoverButton *btn = [[MSHoverButton alloc] initWithFrame:NSZeroRect];
+    btn.image = img;
+    btn.target = self;
+    btn.action = action;
     btn.bordered = NO;
     btn.bezelStyle = NSBezelStyleInline;
     btn.toolTip = tooltip;
     btn.contentTintColor = ColorMutedText();
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [btn.widthAnchor constraintEqualToConstant:24],
-        [btn.heightAnchor constraintEqualToConstant:24]]];
+        [btn.widthAnchor constraintEqualToConstant:26],
+        [btn.heightAnchor constraintEqualToConstant:26]]];
     return btn;
 }
 
@@ -726,8 +883,8 @@ static NSColor *ColorMutedText(void) {
 
     NSButton *left = [self headerIconButton:@"chart.bar.fill" tooltip:@"Open Activity Monitor" action:@selector(openActivityMonitor:)];
     NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
-    label.textColor = NSColor.labelColor;
+    label.font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold];
+    label.textColor = NSColor.whiteColor;
     label.translatesAutoresizingMaskIntoConstraints = NO;
     NSButton *right = [self headerIconButton:@"command" tooltip:@"Menu" action:@selector(showHeaderMenu:)];
 
@@ -748,59 +905,36 @@ static NSColor *ColorMutedText(void) {
     return bar;
 }
 
-- (NSView *)makeSectionDivider:(NSString *)title width:(CGFloat)width {
-    NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSBox *leftLine = [[NSBox alloc] initWithFrame:NSZeroRect];
-    leftLine.boxType = NSBoxCustom;
-    leftLine.borderWidth = 0;
-    leftLine.fillColor = [NSColor colorWithWhite:1.0 alpha:0.10];
-    leftLine.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSBox *rightLine = [[NSBox alloc] initWithFrame:NSZeroRect];
-    rightLine.boxType = NSBoxCustom;
-    rightLine.borderWidth = 0;
-    rightLine.fillColor = [NSColor colorWithWhite:1.0 alpha:0.10];
-    rightLine.translatesAutoresizingMaskIntoConstraints = NO;
-
+- (NSTextField *)makeSectionLabel:(NSString *)title {
     NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    label.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
     label.textColor = ColorMutedText();
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-
-    [row addSubview:leftLine];
-    [row addSubview:label];
-    [row addSubview:rightLine];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [row.widthAnchor constraintEqualToConstant:width],
-        [row.heightAnchor constraintEqualToConstant:16],
-        [label.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
-        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [leftLine.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [leftLine.trailingAnchor constraintEqualToAnchor:label.leadingAnchor constant:-8],
-        [leftLine.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [leftLine.heightAnchor constraintEqualToConstant:1],
-        [rightLine.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:8],
-        [rightLine.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [rightLine.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [rightLine.heightAnchor constraintEqualToConstant:1],
-    ]];
-    return row;
+    return label;
 }
 
-- (NSView *)makeKeyValueRow:(NSString *)title dotColor:(NSColor *)dotColor outValue:(NSTextField * __strong *)outValue {
+- (NSView *)makeHairlineWidth:(CGFloat)width {
+    NSBox *line = [[NSBox alloc] initWithFrame:NSZeroRect];
+    line.boxType = NSBoxCustom;
+    line.borderWidth = 0;
+    line.fillColor = ColorDivider();
+    line.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [line.widthAnchor constraintEqualToConstant:width],
+        [line.heightAnchor constraintEqualToConstant:1]]];
+    return line;
+}
+
+- (NSView *)makeKeyValueRow:(NSString *)title dotColor:(NSColor *)dotColor width:(CGFloat)width outValue:(NSTextField * __strong *)outValue {
     NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
     row.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSTextField *name = [NSTextField labelWithString:title];
-    name.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
-    name.textColor = [NSColor colorWithWhite:0.90 alpha:1.0];
+    name.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    name.textColor = ColorSecondaryText();
     name.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSTextField *val = [NSTextField labelWithString:@"—"];
-    val.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium];
+    val.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold];
     val.textColor = NSColor.whiteColor;
     val.alignment = NSTextAlignmentRight;
     val.translatesAutoresizingMaskIntoConstraints = NO;
@@ -810,8 +944,8 @@ static NSColor *ColorMutedText(void) {
     [row addSubview:val];
 
     NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray arrayWithArray:@[
-        [row.widthAnchor constraintEqualToConstant:kRamContentWidth],
-        [row.heightAnchor constraintEqualToConstant:18],
+        [row.widthAnchor constraintEqualToConstant:width],
+        [row.heightAnchor constraintEqualToConstant:17],
         [name.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
         [val.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
         [val.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
@@ -823,14 +957,14 @@ static NSColor *ColorMutedText(void) {
         dot.translatesAutoresizingMaskIntoConstraints = NO;
         [row addSubview:dot];
         [c addObjectsFromArray:@[
-            [dot.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:2],
+            [dot.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
             [dot.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [dot.widthAnchor constraintEqualToConstant:10],
-            [dot.heightAnchor constraintEqualToConstant:10],
+            [dot.widthAnchor constraintEqualToConstant:9],
+            [dot.heightAnchor constraintEqualToConstant:9],
             [name.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:7],
         ]];
     } else {
-        [c addObject:[name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:2]];
+        [c addObject:[name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor]];
     }
 
     [NSLayoutConstraint activateConstraints:c];
@@ -862,7 +996,7 @@ static NSColor *ColorMutedText(void) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
 }
 
-// MARK: - Process Icon Resolution
+// MARK: - Process Icon & Actions
 
 - (NSImage *)iconForPid:(int32_t)pid {
     NSNumber *key = @(pid);
@@ -891,105 +1025,295 @@ static NSColor *ColorMutedText(void) {
     return icon;
 }
 
-// MARK: - CPU Popover
+- (void)processRowClicked:(MSProcessRowView *)row {
+    int32_t pid = row.pid;
+    NSString *name = row.processName ?: @"Unknown";
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
 
-- (MSGraph *)graphIn:(NSStackView *)stack cpu:(BOOL)cpu {
-    MSGraph *graph = [[MSGraph alloc] initWithFrame:NSZeroRect];
-    graph.engine = _engine;
-    graph.cpu = cpu;
-    graph.translatesAutoresizingMaskIntoConstraints = NO;
-    [graph setAccessibilityElement:YES];
-    [graph setAccessibilityRole:NSAccessibilityImageRole];
-    [graph setAccessibilityLabel:@"CPU utilization history, zero to one hundred percent"];
-    [stack addArrangedSubview:graph];
-    [NSLayoutConstraint activateConstraints:@[
-        [graph.widthAnchor constraintEqualToConstant:324],
-        [graph.heightAnchor constraintEqualToConstant:44]]];
-    return graph;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (app && app.activationPolicy == NSApplicationActivationPolicyRegular) {
+        NSMenuItem *activate = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Switch to %@", name]
+                                                          action:@selector(activateProcessItem:)
+                                                   keyEquivalent:@""];
+        activate.target = self;
+        activate.tag = pid;
+        [menu addItem:activate];
+    }
+
+    char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, pathBuf, sizeof(pathBuf)) > 0) {
+        NSString *path = [NSString stringWithUTF8String:pathBuf];
+        if (path.length > 0) {
+            NSRange appRange = [path rangeOfString:@".app/"];
+            NSString *target = appRange.location != NSNotFound
+                ? [path substringToIndex:appRange.location + 4]
+                : path;
+            NSMenuItem *reveal = [[NSMenuItem alloc] initWithTitle:@"Reveal in Finder"
+                                                            action:@selector(revealProcessItem:)
+                                                     keyEquivalent:@""];
+            reveal.target = self;
+            reveal.representedObject = target;
+            [menu addItem:reveal];
+        }
+    }
+
+    NSMenuItem *copy = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Copy \"%@\" (PID %d)", name, pid]
+                                                  action:@selector(copyProcessItem:)
+                                           keyEquivalent:@""];
+    copy.target = self;
+    copy.representedObject = [NSString stringWithFormat:@"%@ (PID %d)", name, pid];
+    [menu addItem:copy];
+
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(18, 0) inView:row];
 }
+
+- (void)activateProcessItem:(NSMenuItem *)item {
+    [_ramPopover close];
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)item.tag];
+    if (app) [app activateWithOptions:NSApplicationActivateAllWindows];
+}
+
+- (void)revealProcessItem:(NSMenuItem *)item {
+    NSString *path = item.representedObject;
+    if (!path.length) return;
+    [_ramPopover close];
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+}
+
+- (void)copyProcessItem:(NSMenuItem *)item {
+    NSString *text = item.representedObject;
+    if (!text.length) return;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:text forType:NSPasteboardTypeString];
+}
+
+// MARK: - CPU Popover (Dark Frosted Glass)
 
 - (void)makeCpuPopover {
     _cpuPopover = [[NSPopover alloc] init];
     _cpuPopover.behavior = NSPopoverBehaviorTransient;
     _cpuPopover.animates = NO;
     _cpuPopover.delegate = self;
+    _cpuPopover.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 
-    NSStackView *body = [self stack];
-    body.spacing = 10;
-    body.edgeInsets = NSEdgeInsetsMake(10, 14, 14, 14);
-    [body addArrangedSubview:[self makeHeaderWithTitle:@"CPU" width:324]];
-    _cpu = [self detailIn:body];
-    _coreRows = [self stack];
-    _coreRows.spacing = 2;
-    NSScrollView *coreScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-    coreScroll.drawsBackground = NO;
-    coreScroll.hasVerticalScroller = YES;
-    coreScroll.documentView = _coreRows;
-    _coreRows.translatesAutoresizingMaskIntoConstraints = NO;
+    NSVisualEffectView *canvas = [self makeGlassCanvasWithMaterial:NSVisualEffectMaterialPopover];
+    NSStackView *body = [self stackWithSpacing:10];
+    body.edgeInsets = NSEdgeInsetsMake(10, 12, 12, 12);
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // 1. Header
+    [body addArrangedSubview:[self makeHeaderWithTitle:@"CPU" width:kPopoverContentWidth]];
+
+    // 2. Hero Card: Donut + User/System/Idle breakdown
+    _cpuDonut = [[MSDonutGauge alloc] initWithFrame:NSZeroRect];
+    _cpuDonut.seg1Color = ColorCyan();
+    _cpuDonut.seg2Color = ColorWired();
+    _cpuDonut.seg3Color = NSColor.clearColor;
+    _cpuDonut.subText = @"LOAD";
+    _cpuDonut.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_coreRows.leadingAnchor constraintEqualToAnchor:coreScroll.contentView.leadingAnchor],
-        [_coreRows.topAnchor constraintEqualToAnchor:coreScroll.contentView.topAnchor],
-        [_coreRows.widthAnchor constraintEqualToAnchor:coreScroll.contentView.widthAnchor],
-        [coreScroll.widthAnchor constraintEqualToConstant:324],
-        [coreScroll.heightAnchor constraintEqualToConstant:110]]];
-    [coreScroll setAccessibilityLabel:@"Logical CPU utilization"];
-    [body addArrangedSubview:coreScroll];
-    _cpuGraph = [self graphIn:body cpu:YES];
+        [_cpuDonut.widthAnchor constraintEqualToConstant:84],
+        [_cpuDonut.heightAnchor constraintEqualToConstant:84]]];
+
+    NSStackView *cpuStats = [self stackWithSpacing:6];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"User:" dotColor:ColorCyan() width:154 outValue:&_cpuUserValue]];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"System:" dotColor:ColorWired() width:154 outValue:&_cpuSystemValue]];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"Idle:" dotColor:ColorFree() width:154 outValue:&_cpuIdleValue]];
+    _cpuCoresMeta = [NSTextField labelWithString:@"—"];
+    _cpuCoresMeta.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _cpuCoresMeta.textColor = ColorMutedText();
+    [cpuStats addArrangedSubview:_cpuCoresMeta];
+
+    NSStackView *heroRow = [NSStackView stackViewWithViews:@[_cpuDonut, cpuStats]];
+    heroRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    heroRow.alignment = NSLayoutAttributeCenterY;
+    heroRow.spacing = 14;
+    [body addArrangedSubview:[self wrapInCard:heroRow padding:NSEdgeInsetsMake(10, 12, 10, 12) width:kPopoverContentWidth]];
+
+    // 3. Usage History Card
+    NSStackView *histInner = [self stackWithSpacing:6];
+    [histInner addArrangedSubview:[self makeSectionLabel:@"USAGE HISTORY"]];
+    _cpuHistoryGraph = [[MSAreaGraph alloc] initWithFrame:NSZeroRect];
+    _cpuHistoryGraph.engine = _engine;
+    _cpuHistoryGraph.cpu = YES;
+    _cpuHistoryGraph.translatesAutoresizingMaskIntoConstraints = NO;
+    [_cpuHistoryGraph setAccessibilityElement:YES];
+    [_cpuHistoryGraph setAccessibilityRole:NSAccessibilityImageRole];
+    [_cpuHistoryGraph setAccessibilityLabel:@"CPU utilization history"];
+    [histInner addArrangedSubview:_cpuHistoryGraph];
+    [NSLayoutConstraint activateConstraints:@[
+        [_cpuHistoryGraph.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [_cpuHistoryGraph.heightAnchor constraintEqualToConstant:72]]];
+    _cpuHistorySection = [self wrapInCard:histInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+    [body addArrangedSubview:_cpuHistorySection];
+
+    // 4. Cores 2-Column Grid Card
+    NSStackView *coresInner = [self stackWithSpacing:6];
+    [coresInner addArrangedSubview:[self makeSectionLabel:@"LOGICAL CORES"]];
+    _coreGridRows = [self stackWithSpacing:5];
+    _coreGridRows.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _coreScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    _coreScroll.drawsBackground = NO;
+    _coreScroll.hasVerticalScroller = YES;
+    _coreScroll.autohidesScrollers = YES;
+    _coreScroll.documentView = _coreGridRows;
+    _coreScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [_coreGridRows.leadingAnchor constraintEqualToAnchor:_coreScroll.contentView.leadingAnchor],
+        [_coreGridRows.topAnchor constraintEqualToAnchor:_coreScroll.contentView.topAnchor],
+        [_coreGridRows.widthAnchor constraintEqualToAnchor:_coreScroll.contentView.widthAnchor],
+        [_coreScroll.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [_coreScroll.heightAnchor constraintEqualToConstant:112]]];
+    [_coreScroll setAccessibilityLabel:@"Logical CPU utilization"];
+    [coresInner addArrangedSubview:_coreScroll];
+    _coresSection = [self wrapInCard:coresInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+    [body addArrangedSubview:_coresSection];
+
+    _coreBars = [NSMutableArray array];
+    _corePcts = [NSMutableArray array];
+
+    [canvas addSubview:body];
+    [NSLayoutConstraint activateConstraints:@[
+        [canvas.widthAnchor constraintEqualToConstant:kPopoverWidth],
+        [body.leadingAnchor constraintEqualToAnchor:canvas.leadingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:canvas.trailingAnchor],
+        [body.topAnchor constraintEqualToAnchor:canvas.topAnchor],
+        [body.bottomAnchor constraintEqualToAnchor:canvas.bottomAnchor],
+    ]];
 
     NSViewController *controller = [[NSViewController alloc] init];
-    controller.view = body;
+    controller.view = canvas;
     _cpuPopover.contentViewController = controller;
+}
+
+- (NSView *)makeCoreCell:(size_t)index barOut:(MSCoreBar * __strong *)barOut pctOut:(NSTextField * __strong *)pctOut {
+    NSView *cell = [[NSView alloc] initWithFrame:NSZeroRect];
+    cell.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *lbl = [NSTextField labelWithString:[NSString stringWithFormat:@"C%zu", index + 1]];
+    lbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    lbl.textColor = ColorMutedText();
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+    MSCoreBar *bar = [[MSCoreBar alloc] initWithFrame:NSZeroRect];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    *barOut = bar;
+
+    NSTextField *pct = [NSTextField labelWithString:@"0%"];
+    pct.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    pct.textColor = ColorSecondaryText();
+    pct.alignment = NSTextAlignmentRight;
+    pct.translatesAutoresizingMaskIntoConstraints = NO;
+    *pctOut = pct;
+
+    [cell addSubview:lbl];
+    [cell addSubview:bar];
+    [cell addSubview:pct];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [cell.widthAnchor constraintEqualToConstant:122],
+        [cell.heightAnchor constraintEqualToConstant:16],
+        [lbl.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor],
+        [lbl.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        [lbl.widthAnchor constraintEqualToConstant:24],
+        [pct.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor],
+        [pct.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        [pct.widthAnchor constraintEqualToConstant:30],
+        [bar.leadingAnchor constraintEqualToAnchor:lbl.trailingAnchor constant:4],
+        [bar.trailingAnchor constraintEqualToAnchor:pct.leadingAnchor constant:-5],
+        [bar.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        [bar.heightAnchor constraintEqualToConstant:5.5],
+    ]];
+    return cell;
 }
 
 - (void)updateCpuPopover {
     Load load = _snapshot.cpu;
-    NSString *stats = _snapshot.cpuValid ? [NSString stringWithFormat:@"%@ busy   %@ user   %@ system   %@ idle",
-        [self percent:load.busy], [self percent:load.user], [self percent:load.system], [self percent:load.idle]] : @"CPU utilization  —";
-    NSString *logical = _snapshot.logical ? [NSString stringWithFormat:@"%u", _snapshot.logical] : @"—";
-    NSString *physical = _snapshot.physical ? [NSString stringWithFormat:@"%u", _snapshot.physical] : @"—";
-    _cpu.stringValue = [NSString stringWithFormat:@"%@\n%@ logical cores   %@ physical cores", stats, logical, physical];
+    if (_snapshot.cpuValid) {
+        _cpuDonut.seg1Ratio = load.user / 100.0;
+        _cpuDonut.seg2Ratio = load.system / 100.0;
+        _cpuDonut.seg3Ratio = 0.0;
+        _cpuDonut.centerText = [NSString stringWithFormat:@"%.0f%%", load.busy];
+        _cpuUserValue.stringValue = [self percent:load.user];
+        _cpuSystemValue.stringValue = [self percent:load.system];
+        _cpuIdleValue.stringValue = [self percent:load.idle];
+    } else {
+        _cpuDonut.seg1Ratio = _cpuDonut.seg2Ratio = _cpuDonut.seg3Ratio = 0.0;
+        _cpuDonut.centerText = @"—";
+        _cpuUserValue.stringValue = @"—";
+        _cpuSystemValue.stringValue = @"—";
+        _cpuIdleValue.stringValue = @"—";
+    }
+    _cpuDonut.needsDisplay = YES;
+
+    if (_snapshot.physical && _snapshot.logical) {
+        _cpuCoresMeta.stringValue = [NSString stringWithFormat:@"%u physical · %u logical cores",
+            _snapshot.physical, _snapshot.logical];
+    } else {
+        _cpuCoresMeta.stringValue = @"";
+    }
 
     BOOL showCores = [self flag:@"cores"];
-    _coreRows.enclosingScrollView.hidden = !showCores;
+    _coresSection.hidden = !showCores;
     if (showCores) {
         const double *values;
         size_t count = ms_cores(_engine, &values);
-        NSArray<NSView *> *rows = _coreRows.arrangedSubviews;
-        if (rows.count != count) {
-            for (NSView *row in rows) [row removeFromSuperview];
-            for (size_t i = 0; i < count; i++) {
-                NSString *title = [NSString stringWithFormat:@"Logical %zu", i + 1];
-                NSTextField *label = [NSTextField labelWithString:title];
-                label.font = [NSFont systemFontOfSize:11];
-                NSLevelIndicator *bar = [[NSLevelIndicator alloc] initWithFrame:NSZeroRect];
-                bar.levelIndicatorStyle = NSLevelIndicatorStyleContinuousCapacity;
-                bar.maxValue = 100;
-                [bar setAccessibilityLabel:title];
-                NSStackView *row = [NSStackView stackViewWithViews:@[label, bar]];
-                [bar.widthAnchor constraintEqualToConstant:210].active = YES;
-                [_coreRows addArrangedSubview:row];
+        if (_coreBars.count != count) {
+            for (NSView *r in [_coreGridRows.arrangedSubviews copy]) [r removeFromSuperview];
+            [_coreBars removeAllObjects];
+            [_corePcts removeAllObjects];
+            for (size_t i = 0; i < count; i += 2) {
+                MSCoreBar *barA = nil;
+                NSTextField *pctA = nil;
+                NSView *cellA = [self makeCoreCell:i barOut:&barA pctOut:&pctA];
+                [_coreBars addObject:barA];
+                [_corePcts addObject:pctA];
+
+                NSView *rowView;
+                if (i + 1 < count) {
+                    MSCoreBar *barB = nil;
+                    NSTextField *pctB = nil;
+                    NSView *cellB = [self makeCoreCell:i + 1 barOut:&barB pctOut:&pctB];
+                    [_coreBars addObject:barB];
+                    [_corePcts addObject:pctB];
+                    NSStackView *pair = [NSStackView stackViewWithViews:@[cellA, cellB]];
+                    pair.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                    pair.spacing = 12;
+                    rowView = pair;
+                } else {
+                    rowView = cellA;
+                }
+                [_coreGridRows addArrangedSubview:rowView];
             }
-            rows = _coreRows.arrangedSubviews;
         }
         for (size_t i = 0; i < count; i++) {
-            NSStackView *row = (NSStackView *)rows[i];
-            NSLevelIndicator *bar = (NSLevelIndicator *)row.arrangedSubviews.lastObject;
-            bar.hidden = !isfinite(values[i]);
-            if (!bar.hidden) bar.doubleValue = values[i];
+            double v = values[i];
+            MSCoreBar *bar = _coreBars[i];
+            NSTextField *pct = _corePcts[i];
+            if (isfinite(v)) {
+                bar.percent = v;
+                pct.stringValue = [NSString stringWithFormat:@"%.0f%%", v];
+            } else {
+                bar.percent = 0;
+                pct.stringValue = @"—";
+            }
+            bar.needsDisplay = YES;
         }
     }
 
     NSInteger duration = [self choice:@"duration" maximum:2 fallback:1];
     double seconds[] = {60, 300, 900};
-    _cpuGraph.hidden = ![self flag:@"cpuHistory"];
-    _cpuGraph.duration = seconds[duration];
-    if (!_cpuGraph.hidden) _cpuGraph.needsDisplay = YES;
+    _cpuHistorySection.hidden = ![self flag:@"cpuHistory"];
+    _cpuHistoryGraph.duration = seconds[duration];
+    if (!_cpuHistorySection.hidden) _cpuHistoryGraph.needsDisplay = YES;
 
     [_cpuPopover.contentViewController.view layoutSubtreeIfNeeded];
     _cpuPopover.contentSize = _cpuPopover.contentViewController.view.fittingSize;
 }
 
-// MARK: - RAM Popover (Dark Mode Stats-style)
+// MARK: - RAM Popover (Dark Frosted Glass)
 
 - (void)makeRamPopover {
     _ramPopover = [[NSPopover alloc] init];
@@ -998,31 +1322,32 @@ static NSColor *ColorMutedText(void) {
     _ramPopover.delegate = self;
     _ramPopover.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 
-    MSDarkCanvas *canvas = [[MSDarkCanvas alloc] initWithFrame:NSZeroRect];
-    canvas.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSStackView *body = [self stack];
-    body.spacing = 10;
-    body.edgeInsets = NSEdgeInsetsMake(10, 14, 14, 14);
+    NSVisualEffectView *canvas = [self makeGlassCanvasWithMaterial:NSVisualEffectMaterialPopover];
+    NSStackView *body = [self stackWithSpacing:10];
+    body.edgeInsets = NSEdgeInsetsMake(10, 12, 12, 12);
     body.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 1. Header bar
-    [body addArrangedSubview:[self makeHeaderWithTitle:@"RAM" width:kRamContentWidth]];
+    [body addArrangedSubview:[self makeHeaderWithTitle:@"RAM" width:kPopoverContentWidth]];
 
-    // 2. Top Gauges (Pressure + Donut)
+    // 2. Hero Card: Pressure + Donut
     _pressureGauge = [[MSPressureGauge alloc] initWithFrame:NSZeroRect];
     _pressureGauge.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
         [_pressureGauge.widthAnchor constraintEqualToConstant:92],
-        [_pressureGauge.heightAnchor constraintEqualToConstant:86]]];
+        [_pressureGauge.heightAnchor constraintEqualToConstant:84]]];
 
-    _donutGauge = [[MSDonutGauge alloc] initWithFrame:NSZeroRect];
-    _donutGauge.translatesAutoresizingMaskIntoConstraints = NO;
+    _ramDonut = [[MSDonutGauge alloc] initWithFrame:NSZeroRect];
+    _ramDonut.seg1Color = ColorApp();
+    _ramDonut.seg2Color = ColorWired();
+    _ramDonut.seg3Color = ColorCompressed();
+    _ramDonut.subText = @"USED";
+    _ramDonut.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_donutGauge.widthAnchor constraintEqualToConstant:86],
-        [_donutGauge.heightAnchor constraintEqualToConstant:86]]];
+        [_ramDonut.widthAnchor constraintEqualToConstant:84],
+        [_ramDonut.heightAnchor constraintEqualToConstant:84]]];
 
-    NSStackView *gauges = [NSStackView stackViewWithViews:@[_pressureGauge, _donutGauge]];
+    NSStackView *gauges = [NSStackView stackViewWithViews:@[_pressureGauge, _ramDonut]];
     gauges.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     gauges.alignment = NSLayoutAttributeCenterY;
     gauges.spacing = 24;
@@ -1032,78 +1357,70 @@ static NSColor *ColorMutedText(void) {
     gaugesContainer.translatesAutoresizingMaskIntoConstraints = NO;
     [gaugesContainer addSubview:gauges];
     [NSLayoutConstraint activateConstraints:@[
-        [gaugesContainer.widthAnchor constraintEqualToConstant:kRamContentWidth],
-        [gaugesContainer.heightAnchor constraintEqualToConstant:90],
+        [gaugesContainer.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [gaugesContainer.heightAnchor constraintEqualToConstant:86],
         [gauges.centerXAnchor constraintEqualToAnchor:gaugesContainer.centerXAnchor],
         [gauges.centerYAnchor constraintEqualToAnchor:gaugesContainer.centerYAnchor],
     ]];
-    [body addArrangedSubview:gaugesContainer];
+    [body addArrangedSubview:[self wrapInCard:gaugesContainer padding:NSEdgeInsetsMake(8, 12, 8, 12) width:kPopoverContentWidth]];
 
-    // 3. Usage History
-    NSStackView *historyStack = [self stack];
-    historyStack.spacing = 6;
-    [historyStack addArrangedSubview:[self makeSectionDivider:@"USAGE HISTORY" width:kRamContentWidth]];
+    // 3. Usage History Card
+    NSStackView *historyInner = [self stackWithSpacing:6];
+    [historyInner addArrangedSubview:[self makeSectionLabel:@"USAGE HISTORY"]];
     _ramHistoryGraph = [[MSAreaGraph alloc] initWithFrame:NSZeroRect];
     _ramHistoryGraph.engine = _engine;
+    _ramHistoryGraph.cpu = NO;
     _ramHistoryGraph.translatesAutoresizingMaskIntoConstraints = NO;
     [_ramHistoryGraph setAccessibilityElement:YES];
     [_ramHistoryGraph setAccessibilityRole:NSAccessibilityImageRole];
     [_ramHistoryGraph setAccessibilityLabel:@"Memory utilization history"];
-    [historyStack addArrangedSubview:_ramHistoryGraph];
+    [historyInner addArrangedSubview:_ramHistoryGraph];
     [NSLayoutConstraint activateConstraints:@[
-        [_ramHistoryGraph.widthAnchor constraintEqualToConstant:kRamContentWidth],
-        [_ramHistoryGraph.heightAnchor constraintEqualToConstant:80]]];
-    _historySection = historyStack;
-    [body addArrangedSubview:historyStack];
+        [_ramHistoryGraph.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [_ramHistoryGraph.heightAnchor constraintEqualToConstant:72]]];
+    _ramHistorySection = [self wrapInCard:historyInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+    [body addArrangedSubview:_ramHistorySection];
 
-    // 4. Details
-    NSStackView *detailsStack = [self stack];
-    detailsStack.spacing = 6;
-    [detailsStack addArrangedSubview:[self makeSectionDivider:@"DETAILS" width:kRamContentWidth]];
-    [detailsStack addArrangedSubview:[self makeKeyValueRow:@"Used:" dotColor:nil outValue:&_usedValue]];
+    // 4. Details Card
+    NSStackView *detailsInner = [self stackWithSpacing:6];
+    [detailsInner addArrangedSubview:[self makeSectionLabel:@"DETAILS"]];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Used:" dotColor:nil width:kCardInnerWidth outValue:&_usedValue]];
 
     _usageBar = [[MSSegmentedBar alloc] initWithFrame:NSZeroRect];
     _usageBar.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_usageBar.widthAnchor constraintEqualToConstant:kRamContentWidth],
-        [_usageBar.heightAnchor constraintEqualToConstant:9]]];
-    [detailsStack addArrangedSubview:_usageBar];
+        [_usageBar.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [_usageBar.heightAnchor constraintEqualToConstant:8]]];
+    [detailsInner addArrangedSubview:_usageBar];
 
-    [detailsStack addArrangedSubview:[self makeKeyValueRow:@"App:" dotColor:ColorApp() outValue:&_appValue]];
-    [detailsStack addArrangedSubview:[self makeKeyValueRow:@"Wired:" dotColor:ColorWired() outValue:&_wiredValue]];
-    [detailsStack addArrangedSubview:[self makeKeyValueRow:@"Compressed:" dotColor:ColorCompressed() outValue:&_compressedValue]];
-    [detailsStack addArrangedSubview:[self makeKeyValueRow:@"Free:" dotColor:ColorFree() outValue:&_freeValue]];
-    _swapRow = [self makeKeyValueRow:@"Swap:" dotColor:nil outValue:&_swapValue];
-    [detailsStack addArrangedSubview:_swapRow];
-    [body addArrangedSubview:detailsStack];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"App:" dotColor:ColorApp() width:kCardInnerWidth outValue:&_appValue]];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Wired:" dotColor:ColorWired() width:kCardInnerWidth outValue:&_wiredValue]];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Compressed:" dotColor:ColorCompressed() width:kCardInnerWidth outValue:&_compressedValue]];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Free:" dotColor:ColorFree() width:kCardInnerWidth outValue:&_freeValue]];
+    _swapRow = [self makeKeyValueRow:@"Swap:" dotColor:nil width:kCardInnerWidth outValue:&_swapValue];
+    [detailsInner addArrangedSubview:_swapRow];
+    [body addArrangedSubview:[self wrapInCard:detailsInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth]];
 
-    // 5. Top Processes
-    NSStackView *procStack = [self stack];
-    procStack.spacing = 5;
-    [procStack addArrangedSubview:[self makeSectionDivider:@"TOP PROCESSES" width:kRamContentWidth]];
-
-    NSView *colHeader = [[NSView alloc] initWithFrame:NSZeroRect];
-    colHeader.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField *procCol = [NSTextField labelWithString:@"Process"];
-    procCol.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-    procCol.textColor = ColorMutedText();
-    procCol.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField *usageCol = [NSTextField labelWithString:@"Usage"];
-    usageCol.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-    usageCol.textColor = ColorMutedText();
+    // 5. Top Processes Card
+    NSStackView *procInner = [self stackWithSpacing:4];
+    NSView *procHeader = [[NSView alloc] initWithFrame:NSZeroRect];
+    procHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *procTitle = [self makeSectionLabel:@"TOP PROCESSES"];
+    procTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *usageCol = [self makeSectionLabel:@"USAGE"];
     usageCol.alignment = NSTextAlignmentRight;
     usageCol.translatesAutoresizingMaskIntoConstraints = NO;
-    [colHeader addSubview:procCol];
-    [colHeader addSubview:usageCol];
+    [procHeader addSubview:procTitle];
+    [procHeader addSubview:usageCol];
     [NSLayoutConstraint activateConstraints:@[
-        [colHeader.widthAnchor constraintEqualToConstant:kRamContentWidth],
-        [colHeader.heightAnchor constraintEqualToConstant:15],
-        [procCol.leadingAnchor constraintEqualToAnchor:colHeader.leadingAnchor constant:22],
-        [procCol.centerYAnchor constraintEqualToAnchor:colHeader.centerYAnchor],
-        [usageCol.trailingAnchor constraintEqualToAnchor:colHeader.trailingAnchor],
-        [usageCol.centerYAnchor constraintEqualToAnchor:colHeader.centerYAnchor],
+        [procHeader.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [procHeader.heightAnchor constraintEqualToConstant:14],
+        [procTitle.leadingAnchor constraintEqualToAnchor:procHeader.leadingAnchor],
+        [procTitle.centerYAnchor constraintEqualToAnchor:procHeader.centerYAnchor],
+        [usageCol.trailingAnchor constraintEqualToAnchor:procHeader.trailingAnchor],
+        [usageCol.centerYAnchor constraintEqualToAnchor:procHeader.centerYAnchor],
     ]];
-    [procStack addArrangedSubview:colHeader];
+    [procInner addArrangedSubview:procHeader];
 
     _processRowViews = [NSMutableArray arrayWithCapacity:kTopProcessCount];
     _processIcons = [NSMutableArray arrayWithCapacity:kTopProcessCount];
@@ -1111,8 +1428,10 @@ static NSColor *ColorMutedText(void) {
     _processUsages = [NSMutableArray arrayWithCapacity:kTopProcessCount];
 
     for (NSInteger i = 0; i < kTopProcessCount; i++) {
-        NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
+        MSProcessRowView *row = [[MSProcessRowView alloc] initWithFrame:NSZeroRect];
         row.translatesAutoresizingMaskIntoConstraints = NO;
+        row.clickTarget = self;
+        row.clickAction = @selector(processRowClicked:);
 
         NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
         icon.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -1137,16 +1456,16 @@ static NSColor *ColorMutedText(void) {
         [row addSubview:usage];
 
         [NSLayoutConstraint activateConstraints:@[
-            [row.widthAnchor constraintEqualToConstant:kRamContentWidth],
-            [row.heightAnchor constraintEqualToConstant:19],
-            [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [row.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+            [row.heightAnchor constraintEqualToConstant:21],
+            [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:3],
             [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
             [icon.widthAnchor constraintEqualToConstant:15],
             [icon.heightAnchor constraintEqualToConstant:15],
             [name.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:7],
             [name.trailingAnchor constraintLessThanOrEqualToAnchor:usage.leadingAnchor constant:-8],
             [name.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [usage.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [usage.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-3],
             [usage.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
         ]];
 
@@ -1154,13 +1473,13 @@ static NSColor *ColorMutedText(void) {
         [_processIcons addObject:icon];
         [_processNames addObject:name];
         [_processUsages addObject:usage];
-        [procStack addArrangedSubview:row];
+        [procInner addArrangedSubview:row];
     }
-    [body addArrangedSubview:procStack];
+    [body addArrangedSubview:[self wrapInCard:procInner padding:NSEdgeInsetsMake(9, 12, 8, 12) width:kPopoverContentWidth]];
 
     [canvas addSubview:body];
     [NSLayoutConstraint activateConstraints:@[
-        [canvas.widthAnchor constraintEqualToConstant:kRamPopoverWidth],
+        [canvas.widthAnchor constraintEqualToConstant:kPopoverWidth],
         [body.leadingAnchor constraintEqualToAnchor:canvas.leadingAnchor],
         [body.trailingAnchor constraintEqualToAnchor:canvas.trailingAnchor],
         [body.topAnchor constraintEqualToAnchor:canvas.topAnchor],
@@ -1189,15 +1508,13 @@ static NSColor *ColorMutedText(void) {
         double appRatio = (double)appBytes / total;
         double wiredRatio = (double)m.wired / total;
         double compRatio = (double)m.compressed / total;
-        double freeRatio = (double)freeBytes / total;
         double usedPct = 100.0 * (double)m.used / total;
 
-        _donutGauge.appRatio = appRatio;
-        _donutGauge.wiredRatio = wiredRatio;
-        _donutGauge.compressedRatio = compRatio;
-        _donutGauge.freeRatio = freeRatio;
-        _donutGauge.centerText = [NSString stringWithFormat:@"%.0f%%", usedPct];
-        _donutGauge.needsDisplay = YES;
+        _ramDonut.seg1Ratio = appRatio;
+        _ramDonut.seg2Ratio = wiredRatio;
+        _ramDonut.seg3Ratio = compRatio;
+        _ramDonut.centerText = [NSString stringWithFormat:@"%.0f%%", usedPct];
+        _ramDonut.needsDisplay = YES;
 
         _usageBar.appRatio = appRatio;
         _usageBar.wiredRatio = wiredRatio;
@@ -1210,8 +1527,8 @@ static NSColor *ColorMutedText(void) {
         _compressedValue.stringValue = FormatBytes(m.compressed);
         _freeValue.stringValue = FormatBytes(freeBytes);
     } else {
-        _donutGauge.centerText = @"—";
-        _donutGauge.needsDisplay = YES;
+        _ramDonut.centerText = @"—";
+        _ramDonut.needsDisplay = YES;
         _usedValue.stringValue = @"—";
         _appValue.stringValue = @"—";
         _wiredValue.stringValue = @"—";
@@ -1226,18 +1543,21 @@ static NSColor *ColorMutedText(void) {
 
     NSInteger duration = [self choice:@"duration" maximum:2 fallback:1];
     double seconds[] = {60, 300, 900};
-    _historySection.hidden = ![self flag:@"memoryHistory"];
+    _ramHistorySection.hidden = ![self flag:@"memoryHistory"];
     _ramHistoryGraph.duration = seconds[duration];
-    if (!_historySection.hidden) _ramHistoryGraph.needsDisplay = YES;
+    if (!_ramHistorySection.hidden) _ramHistoryGraph.needsDisplay = YES;
 
     NSInteger shown = MIN(_processCount, kTopProcessCount);
     for (NSInteger i = 0; i < kTopProcessCount; i++) {
-        NSView *row = _processRowViews[(NSUInteger)i];
+        MSProcessRowView *row = _processRowViews[(NSUInteger)i];
         if (i < shown && _processRows != NULL) {
             const MSProcessMemory *proc = &_processRows[i];
             NSString *name = proc->name[0] ? [NSString stringWithUTF8String:proc->name] : nil;
+            name = name ?: @"Unknown";
+            row.pid = proc->pid;
+            row.processName = name;
             _processIcons[(NSUInteger)i].image = [self iconForPid:proc->pid];
-            _processNames[(NSUInteger)i].stringValue = name ?: @"Unknown";
+            _processNames[(NSUInteger)i].stringValue = name;
             _processUsages[(NSUInteger)i].stringValue = FormatBytes(proc->bytes);
             row.hidden = NO;
         } else {
@@ -1313,14 +1633,19 @@ static NSColor *ColorMutedText(void) {
 
 - (void)discardPopovers {
     _cpuPopover = nil;
-    _coreRows = nil;
-    _cpu = nil;
-    _cpuGraph = nil;
+    _cpuDonut = nil;
+    _cpuUserValue = _cpuSystemValue = _cpuIdleValue = _cpuCoresMeta = nil;
+    _cpuHistorySection = _coresSection = nil;
+    _cpuHistoryGraph = nil;
+    _coreGridRows = nil;
+    _coreScroll = nil;
+    _coreBars = nil;
+    _corePcts = nil;
 
     _ramPopover = nil;
     _pressureGauge = nil;
-    _donutGauge = nil;
-    _historySection = nil;
+    _ramDonut = nil;
+    _ramHistorySection = nil;
     _ramHistoryGraph = nil;
     _usedValue = _appValue = _wiredValue = _compressedValue = _freeValue = _swapValue = nil;
     _usageBar = nil;
@@ -1334,7 +1659,7 @@ static NSColor *ColorMutedText(void) {
     _processRows = NULL;
 }
 
-// MARK: - Settings & About
+// MARK: - Settings Window (Dark Frosted Glass Grouped Cards)
 
 - (void)about:(id)sender {
     (void)sender;
@@ -1344,88 +1669,162 @@ static NSColor *ColorMutedText(void) {
     [NSApp orderFrontStandardAboutPanel:nil];
 }
 
-- (void)addSetting:(NSString *)name key:(NSString *)key items:(NSArray<NSString *> *)items to:(NSStackView *)column {
+- (NSView *)makeSettingRow:(NSString *)label control:(NSControl *)control width:(CGFloat)width {
+    NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *title = [NSTextField labelWithString:label];
+    title.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    title.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    control.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [row addSubview:title];
+    [row addSubview:control];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.widthAnchor constraintEqualToConstant:width],
+        [row.heightAnchor constraintEqualToConstant:26],
+        [title.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [title.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    ]];
+    return row;
+}
+
+- (void)addSettingRow:(NSString *)name key:(NSString *)key items:(NSArray<NSString *> *)items to:(NSStackView *)cardStack width:(CGFloat)width divider:(BOOL)divider {
+    if (divider) [cardStack addArrangedSubview:[self makeHairlineWidth:width]];
     NSControl *control;
     if (items) {
         NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        popup.controlSize = NSControlSizeSmall;
+        popup.font = [NSFont systemFontOfSize:12];
         [popup addItemsWithTitles:items];
         control = popup;
     } else {
-        control = [NSButton checkboxWithTitle:name target:self action:@selector(saveSetting:)];
+        NSSwitch *sw = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+        sw.controlSize = NSControlSizeMini;
+        control = sw;
     }
     control.identifier = key;
     control.target = self;
     control.action = @selector(saveSetting:);
     [control setAccessibilityLabel:name];
     _controls[key] = control;
-    if (items) {
-        NSStackView *row = [NSStackView stackViewWithViews:@[[NSTextField labelWithString:name], control]];
-        [column addArrangedSubview:row];
-    } else [column addArrangedSubview:control];
+    [cardStack addArrangedSubview:[self makeSettingRow:name control:control width:width]];
 }
 
-- (void)addLabelSetting:(NSString *)title key:(NSString *)key to:(NSStackView *)column {
+- (void)addLabelSettingRow:(NSString *)title key:(NSString *)key to:(NSStackView *)cardStack width:(CGFloat)width divider:(BOOL)divider {
+    if (divider) [cardStack addArrangedSubview:[self makeHairlineWidth:width]];
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    field.controlSize = NSControlSizeSmall;
+    field.font = [NSFont systemFontOfSize:12];
     field.identifier = key;
     field.target = self;
     field.action = @selector(saveSetting:);
     field.cell.sendsActionOnEndEditing = YES;
     [field setAccessibilityLabel:title];
-    [field.widthAnchor constraintEqualToConstant:110].active = YES;
+    [field.widthAnchor constraintEqualToConstant:104].active = YES;
     _controls[key] = field;
-    [column addArrangedSubview:[NSStackView stackViewWithViews:@[[NSTextField labelWithString:title], field]]];
+    [cardStack addArrangedSubview:[self makeSettingRow:title control:field width:width]];
+}
+
+- (NSView *)makeSettingsGroup:(NSString *)title cardStack:(NSStackView *)cardStack width:(CGFloat)width {
+    NSStackView *group = [self stackWithSpacing:6];
+    NSTextField *hdr = [self makeSectionLabel:title];
+    [group addArrangedSubview:hdr];
+    [group addArrangedSubview:[self wrapInCard:cardStack padding:NSEdgeInsetsMake(8, 12, 8, 12) width:width]];
+    return group;
 }
 
 - (void)makeSettings {
     _controls = [NSMutableDictionary dictionary];
-    NSStackView *left = [self stack], *right = [self stack];
-    left.spacing = right.spacing = 8;
+    const CGFloat colW = 276.0;
+    const CGFloat innerW = colW - 24.0;
     NSArray *modes = @[@"Enabled", @"Hidden", @"Disabled"];
-    [self addHeading:@"General" to:left];
-    _login = [NSButton checkboxWithTitle:@"Launch at Login" target:self action:@selector(changeLogin:)];
-    [left addArrangedSubview:_login];
-    _loginMessage = [self detailIn:left];
-    [_loginMessage.widthAnchor constraintLessThanOrEqualToConstant:230].active = YES;
-    [left addArrangedSubview:[NSButton buttonWithTitle:@"Open Login Items…" target:self action:@selector(openLoginItems:)]];
-    [self addSetting:@"Adaptive refresh" key:@"adaptive" items:nil to:left];
-    [self addSetting:@"Refresh interval (s)" key:@"interval" items:Intervals() to:left];
-    [left addArrangedSubview:[NSButton buttonWithTitle:@"Reset to Defaults" target:self action:@selector(resetSettings:)]];
-    [self addHeading:@"CPU" to:left];
-    [self addSetting:@"Module" key:@"cpu" items:modes to:left];
-    [self addSetting:@"Per-core details" key:@"cores" items:nil to:left];
-    [self addSetting:@"CPU history" key:@"cpuHistory" items:nil to:left];
-    [self addHeading:@"Memory" to:right];
-    [self addSetting:@"Module" key:@"memory" items:modes to:right];
-    [self addSetting:@"Memory pressure" key:@"pressure" items:nil to:right];
-    [self addSetting:@"Swap details" key:@"swap" items:nil to:right];
-    [self addSetting:@"Memory history" key:@"memoryHistory" items:nil to:right];
-    [self addHeading:@"Appearance" to:right];
-    [self addSetting:@"Labels" key:@"style" items:@[@"Full", @"Short", @"None", @"Custom"] to:right];
-    [self addLabelSetting:@"CPU label" key:@"cpuLabel" to:right];
-    [self addLabelSetting:@"Memory label" key:@"memoryLabel" to:right];
-    [self addSetting:@"Precision" key:@"precision" items:@[@"Integer", @"One decimal"] to:right];
-    [self addSetting:@"Order" key:@"order" items:@[@"CPU first", @"Memory first"] to:right];
-    [self addSetting:@"Memory format" key:@"memoryFormat" items:@[@"Percentage", @"Used GiB"] to:right];
-    [self addSetting:@"Show separator" key:@"separator" items:nil to:right];
-    [self addSetting:@"History window" key:@"duration" items:Durations() to:right];
-    NSStackView *form = [NSStackView stackViewWithViews:@[left, right]];
+
+    // Left column: General + CPU
+    NSStackView *generalCard = [self stackWithSpacing:6];
+    _login = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    _login.controlSize = NSControlSizeMini;
+    _login.target = self;
+    _login.action = @selector(changeLogin:);
+    [_login setAccessibilityLabel:@"Launch at Login"];
+    [generalCard addArrangedSubview:[self makeSettingRow:@"Launch at Login" control:_login width:innerW]];
+
+    _loginMessage = [NSTextField labelWithString:@""];
+    _loginMessage.font = [NSFont systemFontOfSize:11];
+    _loginMessage.textColor = ColorYellow();
+    _loginMessage.maximumNumberOfLines = 0;
+    _loginMessage.hidden = YES;
+    [generalCard addArrangedSubview:_loginMessage];
+
+    [self addSettingRow:@"Adaptive refresh" key:@"adaptive" items:nil to:generalCard width:innerW divider:YES];
+    [self addSettingRow:@"Refresh interval (s)" key:@"interval" items:Intervals() to:generalCard width:innerW divider:YES];
+    [generalCard addArrangedSubview:[self makeHairlineWidth:innerW]];
+
+    NSButton *loginItemsBtn = [NSButton buttonWithTitle:@"Login Items…" target:self action:@selector(openLoginItems:)];
+    loginItemsBtn.controlSize = NSControlSizeSmall;
+    NSButton *resetBtn = [NSButton buttonWithTitle:@"Reset Defaults" target:self action:@selector(resetSettings:)];
+    resetBtn.controlSize = NSControlSizeSmall;
+    NSStackView *btnRow = [NSStackView stackViewWithViews:@[loginItemsBtn, resetBtn]];
+    btnRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    btnRow.spacing = 8;
+    [generalCard addArrangedSubview:btnRow];
+
+    NSStackView *cpuCard = [self stackWithSpacing:6];
+    [self addSettingRow:@"Module" key:@"cpu" items:modes to:cpuCard width:innerW divider:NO];
+    [self addSettingRow:@"Per-core details" key:@"cores" items:nil to:cpuCard width:innerW divider:YES];
+    [self addSettingRow:@"CPU history" key:@"cpuHistory" items:nil to:cpuCard width:innerW divider:YES];
+
+    NSStackView *leftCol = [self stackWithSpacing:14];
+    [leftCol addArrangedSubview:[self makeSettingsGroup:@"GENERAL" cardStack:generalCard width:colW]];
+    [leftCol addArrangedSubview:[self makeSettingsGroup:@"CPU" cardStack:cpuCard width:colW]];
+
+    // Right column: Memory + Appearance
+    NSStackView *memCard = [self stackWithSpacing:6];
+    [self addSettingRow:@"Module" key:@"memory" items:modes to:memCard width:innerW divider:NO];
+    [self addSettingRow:@"Memory pressure" key:@"pressure" items:nil to:memCard width:innerW divider:YES];
+    [self addSettingRow:@"Swap details" key:@"swap" items:nil to:memCard width:innerW divider:YES];
+    [self addSettingRow:@"Memory history" key:@"memoryHistory" items:nil to:memCard width:innerW divider:YES];
+
+    NSStackView *appCard = [self stackWithSpacing:6];
+    [self addSettingRow:@"Labels" key:@"style" items:@[@"Full", @"Short", @"None", @"Custom"] to:appCard width:innerW divider:NO];
+    [self addLabelSettingRow:@"CPU label" key:@"cpuLabel" to:appCard width:innerW divider:YES];
+    [self addLabelSettingRow:@"Memory label" key:@"memoryLabel" to:appCard width:innerW divider:YES];
+    [self addSettingRow:@"Precision" key:@"precision" items:@[@"Integer", @"One decimal"] to:appCard width:innerW divider:YES];
+    [self addSettingRow:@"Order" key:@"order" items:@[@"CPU first", @"Memory first"] to:appCard width:innerW divider:YES];
+    [self addSettingRow:@"Memory format" key:@"memoryFormat" items:@[@"Percentage", @"Used GiB"] to:appCard width:innerW divider:YES];
+    [self addSettingRow:@"History window" key:@"duration" items:Durations() to:appCard width:innerW divider:YES];
+
+    NSStackView *rightCol = [self stackWithSpacing:14];
+    [rightCol addArrangedSubview:[self makeSettingsGroup:@"MEMORY" cardStack:memCard width:colW]];
+    [rightCol addArrangedSubview:[self makeSettingsGroup:@"APPEARANCE" cardStack:appCard width:colW]];
+
+    NSStackView *form = [NSStackView stackViewWithViews:@[leftCol, rightCol]];
     form.alignment = NSLayoutAttributeTop;
-    form.spacing = 30;
-    NSSize size = form.fittingSize;
-    const CGFloat verticalInset = 18, horizontalInset = 20;
-    NSRect frame = NSMakeRect(0, 0, size.width + 2 * horizontalInset, size.height + 2 * verticalInset);
-    _settings = [[NSWindow alloc] initWithContentRect:frame
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    form.spacing = 16;
+    form.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSVisualEffectView *bg = [self makeGlassCanvasWithMaterial:NSVisualEffectMaterialUnderWindowBackground];
+    [bg addSubview:form];
+    [NSLayoutConstraint activateConstraints:@[
+        [form.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor constant:18],
+        [form.trailingAnchor constraintEqualToAnchor:bg.trailingAnchor constant:-18],
+        [form.topAnchor constraintEqualToAnchor:bg.topAnchor constant:38],
+        [form.bottomAnchor constraintEqualToAnchor:bg.bottomAnchor constant:-18],
+    ]];
+
+    NSSize size = bg.fittingSize;
+    _settings = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
     _settings.releasedWhenClosed = NO;
     _settings.title = @"Macstats Settings";
-    NSView *content = _settings.contentView;
-    form.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:form];
-    [NSLayoutConstraint activateConstraints:@[
-        [form.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:horizontalInset],
-        [form.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-horizontalInset],
-        [form.topAnchor constraintEqualToAnchor:content.topAnchor constant:verticalInset],
-        [form.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-verticalInset]]];
+    _settings.titlebarAppearsTransparent = YES;
+    _settings.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _settings.contentView = bg;
     [_settings center];
 }
 
@@ -1436,9 +1835,13 @@ static NSColor *ColorMutedText(void) {
             NSPopUpButton *popup = (NSPopUpButton *)control;
             NSInteger fallback = [@[@"interval", @"duration"] containsObject:key] ? 1 : 0;
             [popup selectItemAtIndex:[self choice:key maximum:popup.numberOfItems - 1 fallback:fallback]];
+        } else if ([control isKindOfClass:NSSwitch.class]) {
+            ((NSSwitch *)control).state = [self flag:key] ? NSControlStateValueOn : NSControlStateValueOff;
         } else if ([control isKindOfClass:NSButton.class]) {
             ((NSButton *)control).state = [self flag:key] ? NSControlStateValueOn : NSControlStateValueOff;
-        } else control.stringValue = [self label:key fallback:[key isEqualToString:@"cpuLabel"] ? @"CPU" : @"RAM"];
+        } else {
+            control.stringValue = [self label:key fallback:[key isEqualToString:@"cpuLabel"] ? @"CPU" : @"RAM"];
+        }
     }
 }
 
@@ -1457,6 +1860,8 @@ static NSColor *ColorMutedText(void) {
     NSString *key = control.identifier;
     if ([control isKindOfClass:NSPopUpButton.class]) {
         [_prefs setInteger:((NSPopUpButton *)control).indexOfSelectedItem forKey:key];
+    } else if ([control isKindOfClass:NSSwitch.class]) {
+        [_prefs setBool:((NSSwitch *)control).state == NSControlStateValueOn forKey:key];
     } else if ([control isKindOfClass:NSButton.class]) {
         [_prefs setBool:((NSButton *)control).state == NSControlStateValueOn forKey:key];
     } else {
@@ -1480,8 +1885,11 @@ static NSColor *ColorMutedText(void) {
 
 - (void)updateLogin {
     SMAppServiceStatus state = SMAppService.mainAppService.status;
-    _login.state = state == SMAppServiceStatusEnabled || state == SMAppServiceStatusRequiresApproval;
-    _loginMessage.stringValue = state == SMAppServiceStatusRequiresApproval ? @"Approval required in System Settings." : @"";
+    _login.state = (state == SMAppServiceStatusEnabled || state == SMAppServiceStatusRequiresApproval)
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL needsApproval = (state == SMAppServiceStatusRequiresApproval);
+    _loginMessage.stringValue = needsApproval ? @"Approval required in System Settings." : @"";
+    _loginMessage.hidden = !needsApproval;
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)note { (void)note; if (_settings.visible) [self updateLogin]; }
@@ -1492,7 +1900,10 @@ static NSColor *ColorMutedText(void) {
     SMAppService *service = SMAppService.mainAppService;
     BOOL success = _login.state == NSControlStateValueOn ? [service registerAndReturnError:&error] : [service unregisterAndReturnError:&error];
     [self updateLogin];
-    if (!success) _loginMessage.stringValue = error.localizedDescription ?: @"Could not update Login Items.";
+    if (!success) {
+        _loginMessage.stringValue = error.localizedDescription ?: @"Could not update Login Items.";
+        _loginMessage.hidden = NO;
+    }
 }
 
 - (void)openLoginItems:(id)sender { (void)sender; [SMAppService openSystemSettingsLoginItems]; }

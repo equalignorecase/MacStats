@@ -17,6 +17,9 @@ cp packaging/Info.plist "$app/Contents/Info.plist"
 if [[ -n "${MACSTATS_BUNDLE_ID:-}" ]]; then
   plutil -replace CFBundleIdentifier -string "$MACSTATS_BUNDLE_ID" "$app/Contents/Info.plist"
 fi
+if [[ -n "${MACSTATS_VERSION:-}" ]]; then
+  plutil -replace CFBundleShortVersionString -string "$MACSTATS_VERSION" "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist"
 xcrun swift -module-cache-path "$scratch/modules" packaging/icon.swift "$app/Contents/Resources/AppIcon.icns"
 if [[ -n "${MACSTATS_SIGN_ID:-}" ]]; then
@@ -36,7 +39,27 @@ if [[ -n "${MACSTATS_NOTARY_PROFILE:-}" ]]; then
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
 fi
+rm -rf "dist/$arch/Macstats.app"
 ditto "$app" "dist/$arch/Macstats.app"
+
+# Archive (.zip)
 ditto -c -k --keepParent "$app" "$scratch/Macstats-$arch.zip"
 mv "$scratch/Macstats-$arch.zip" "dist/Macstats-$arch.zip"
-(cd dist && shasum -a 256 "Macstats-$arch.zip" > "Macstats-$arch.zip.sha256")
+
+# Installer disk image (.dmg) with drag-to-Applications symlink
+dmg_stage="$scratch/dmg"
+mkdir -p "$dmg_stage"
+ditto "$app" "$dmg_stage/Macstats.app"
+ln -s /Applications "$dmg_stage/Applications"
+hdiutil create -volname "Macstats" -srcfolder "$dmg_stage" -ov -format UDZO "$scratch/Macstats-$arch.dmg"
+if [[ -n "${MACSTATS_SIGN_ID:-}" ]]; then
+  codesign --force --timestamp --sign "$MACSTATS_SIGN_ID" "$scratch/Macstats-$arch.dmg"
+fi
+mv "$scratch/Macstats-$arch.dmg" "dist/Macstats-$arch.dmg"
+
+# Checksums
+(
+  cd dist
+  shasum -a 256 "Macstats-$arch.zip" > "Macstats-$arch.zip.sha256"
+  shasum -a 256 "Macstats-$arch.dmg" > "Macstats-$arch.dmg.sha256"
+)
