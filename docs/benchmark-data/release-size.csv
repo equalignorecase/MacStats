@@ -1,0 +1,9 @@
+opt_level,lto,pre_bundle_executable_bytes
+3,true,357440
+2,true,357440
+s,true,340928
+z,true,341008
+3,thin,394832
+2,thin,394848
+s,thin,378896
+z,thin,379424

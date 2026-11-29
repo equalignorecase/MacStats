@@ -1,0 +1,53 @@
+name: Release artifacts
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: scripts/build.sh universal
+      - name: Configure signing and notarization
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.MACSTATS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACSTATS_CERTIFICATE_PASSWORD }}
+          SIGN_ID: ${{ vars.MACSTATS_SIGN_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.MACSTATS_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.MACSTATS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACSTATS_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CERTIFICATE" ]]; then exit 0; fi
+          keychain="$RUNNER_TEMP/macstats.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$RUNNER_TEMP/macstats.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/macstats.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/macstats.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          test -n "$SIGN_ID"
+          echo "MACSTATS_SIGN_ID=$SIGN_ID" >> "$GITHUB_ENV"
+          if [[ -n "$NOTARY_APPLE_ID" && -n "$NOTARY_TEAM_ID" && -n "$NOTARY_PASSWORD" ]]; then
+            xcrun notarytool store-credentials macstats --keychain "$keychain" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+            echo "MACSTATS_NOTARY_PROFILE=macstats" >> "$GITHUB_ENV"
+            echo "MACSTATS_NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          fi
+      - run: |
+          for arch in arm64 x86_64 universal; do
+            scripts/bundle.sh "$arch"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Macstats
+          path: |
+            dist/*.zip
+            dist/*.sha256
