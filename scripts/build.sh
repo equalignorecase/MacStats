@@ -10,6 +10,6 @@ case "${1:-universal}" in
     "$0" x86_64
     mkdir -p target/universal
     xcrun lipo -create target/{aarch64,x86_64}-apple-darwin/release/macstats -output target/universal/macstats
-    xcrun lipo -verify_arch arm64 x86_64 target/universal/macstats ;;
+    xcrun lipo target/universal/macstats -verify_arch arm64 x86_64 ;;
   *) echo "Usage: $0 [arm64|x86_64|universal]" >&2; exit 2 ;;
 esac
