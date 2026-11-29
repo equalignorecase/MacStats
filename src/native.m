@@ -569,6 +569,8 @@ static NSColor *ColorSecondaryText(void) {
     NSMutableArray<NSTextField *> *_processUsages;
     NSMutableDictionary<NSNumber *, NSImage *> *_iconCache;
     NSImage *_genericIcon;
+    NSImage *_cpuSymbol;
+    NSImage *_ramSymbol;
     const MSProcessMemory *_processRows;
     NSInteger _processCount;
 
@@ -578,6 +580,8 @@ static NSColor *ColorSecondaryText(void) {
     NSMutableDictionary<NSString *, NSControl *> *_controls;
 
     dispatch_source_t _pressureSource;
+    id _globalClickMonitor;
+    id _localKeyMonitor;
     unsigned long _pressureState;
     BOOL _sleeping, _inactive;
     double _interval;
@@ -601,6 +605,11 @@ static NSColor *ColorSecondaryText(void) {
     _iconCache = [NSMutableDictionary dictionary];
     _genericIcon = [NSImage imageWithSystemSymbolName:@"cube.fill" accessibilityDescription:nil];
     _genericIcon.size = NSMakeSize(15, 15);
+    NSImageSymbolConfiguration *barSymCfg = [NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightMedium];
+    _cpuSymbol = [[NSImage imageWithSystemSymbolName:@"cpu" accessibilityDescription:@"CPU"] imageWithSymbolConfiguration:barSymCfg];
+    _cpuSymbol.template = YES;
+    _ramSymbol = [[NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"RAM"] imageWithSymbolConfiguration:barSymCfg];
+    _ramSymbol.template = YES;
 
     [self syncStatusItems];
 
@@ -609,6 +618,7 @@ static NSColor *ColorSecondaryText(void) {
     [workspace addObserver:self selector:@selector(wake:) name:NSWorkspaceDidWakeNotification object:nil];
     [workspace addObserver:self selector:@selector(inactive:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
     [workspace addObserver:self selector:@selector(active:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(appActivated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(power:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
     [self schedule];
 }
@@ -626,7 +636,8 @@ static NSColor *ColorSecondaryText(void) {
 
 - (NSStatusItem *)createStatusItemWithAction:(SEL)action label:(NSString *)label {
     NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    item.button.font = [NSFont monospacedDigitSystemFontOfSize:[NSFont systemFontSize] weight:NSFontWeightRegular];
+    item.button.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium];
+    item.button.imagePosition = NSImageLeft;
     item.button.target = self;
     item.button.action = action;
     [item.button setAccessibilityLabel:label];
@@ -776,24 +787,29 @@ static NSColor *ColorSecondaryText(void) {
     _lastCpu = cpuKey;
     _lastMemory = memoryKey;
 
-    NSInteger style = [self choice:@"style" maximum:3 fallback:0];
-    NSString *cpuLabel = @[@"CPU", @"C", @"", [self label:@"cpuLabel" fallback:@"CPU"]][style];
-    NSString *memoryLabel = @[@"RAM", @"M", @"", [self label:@"memoryLabel" fallback:@"RAM"]][style];
+    NSInteger style = [self choice:@"style" maximum:4 fallback:0];
+    BOOL useIcon = (style == 0);
+    NSString *cpuLabel = @[@"", @"CPU", @"C", @"", [self label:@"cpuLabel" fallback:@"CPU"]][style];
+    NSString *memoryLabel = @[@"", @"RAM", @"M", @"", [self label:@"memoryLabel" fallback:@"RAM"]][style];
 
     if (showCpu && _cpuStatus) {
         NSString *cpuText = [self percent:_snapshot.cpuValid ? _snapshot.cpu.busy : NAN];
         if (cpuLabel.length) cpuText = [NSString stringWithFormat:@"%@ %@", cpuLabel, cpuText];
+        NSImage *img = useIcon ? _cpuSymbol : nil;
+        if (_cpuStatus.button.image != img) _cpuStatus.button.image = img;
         if (![_cpuStatus.button.title isEqualToString:cpuText]) {
             _cpuStatus.button.title = cpuText;
-            [_cpuStatus.button setAccessibilityLabel:[@"Macstats " stringByAppendingString:cpuText]];
+            [_cpuStatus.button setAccessibilityLabel:[@"Macstats CPU " stringByAppendingString:cpuText]];
         }
     }
     if (showMemory && _ramStatus) {
         NSString *memoryText = !_snapshot.memoryValid ? @"—" : used ? GiB(_snapshot.memory.used) : [self percent:memory];
         if (memoryLabel.length) memoryText = [NSString stringWithFormat:@"%@ %@", memoryLabel, memoryText];
+        NSImage *img = useIcon ? _ramSymbol : nil;
+        if (_ramStatus.button.image != img) _ramStatus.button.image = img;
         if (![_ramStatus.button.title isEqualToString:memoryText]) {
             _ramStatus.button.title = memoryText;
-            [_ramStatus.button setAccessibilityLabel:[@"Macstats " stringByAppendingString:memoryText]];
+            [_ramStatus.button setAccessibilityLabel:[@"Macstats RAM " stringByAppendingString:memoryText]];
         }
     }
 }
@@ -1571,6 +1587,51 @@ static NSColor *ColorSecondaryText(void) {
 
 // MARK: - Popover Toggles & Lifecycle
 
+- (void)closePopovers {
+    if (_cpuPopover.shown) [_cpuPopover close];
+    if (_ramPopover.shown) [_ramPopover close];
+}
+
+- (void)installDismissMonitors {
+    if (!_globalClickMonitor) {
+        __weak Macstats *weakSelf = self;
+        _globalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+                                                                     handler:^(NSEvent *event) {
+            (void)event;
+            [weakSelf closePopovers];
+        }];
+    }
+    if (!_localKeyMonitor) {
+        __weak Macstats *weakSelf = self;
+        _localKeyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                 handler:^NSEvent *(NSEvent *event) {
+            if (event.keyCode == 53) {
+                [weakSelf closePopovers];
+                return nil;
+            }
+            return event;
+        }];
+    }
+}
+
+- (void)removeDismissMonitors {
+    if (_globalClickMonitor) {
+        [NSEvent removeMonitor:_globalClickMonitor];
+        _globalClickMonitor = nil;
+    }
+    if (_localKeyMonitor) {
+        [NSEvent removeMonitor:_localKeyMonitor];
+        _localKeyMonitor = nil;
+    }
+}
+
+- (void)appActivated:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (app && ![app isEqual:NSRunningApplication.currentApplication]) {
+        [self closePopovers];
+    }
+}
+
 - (void)toggleCpuPopover:(id)sender {
     (void)sender;
     if (_ramPopover.shown) [_ramPopover close];
@@ -1578,6 +1639,7 @@ static NSColor *ColorSecondaryText(void) {
     if (!_cpuPopover) [self makeCpuPopover];
     [self updateCpuPopover];
     [_cpuPopover showRelativeToRect:_cpuStatus.button.bounds ofView:_cpuStatus.button preferredEdge:NSRectEdgeMinY];
+    [self installDismissMonitors];
     [self schedule];
 }
 
@@ -1592,22 +1654,26 @@ static NSColor *ColorSecondaryText(void) {
     }
     [self updateRamPopover];
     [_ramPopover showRelativeToRect:_ramStatus.button.bounds ofView:_ramStatus.button preferredEdge:NSRectEdgeMinY];
+    [self installDismissMonitors];
     [self schedule];
 }
 
 - (void)toggleFallback:(id)sender {
     (void)sender;
+    if (_cpuPopover.shown || _ramPopover.shown) { [self closePopovers]; return; }
     if ([self module:@"memory"] != 2) {
         if (!_ramPopover) [self makeRamPopover];
         _nextSwap = 0;
         _processCount = (NSInteger)ms_processes(_engine, &_processRows);
         [self updateRamPopover];
         [_ramPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [self installDismissMonitors];
         [self schedule];
     } else if ([self module:@"cpu"] != 2) {
         if (!_cpuPopover) [self makeCpuPopover];
         [self updateCpuPopover];
         [_cpuPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [self installDismissMonitors];
         [self schedule];
     } else {
         [self showSettings:nil];
@@ -1626,6 +1692,9 @@ static NSColor *ColorSecondaryText(void) {
         _processCount = 0;
         _processRows = NULL;
         [_iconCache removeAllObjects];
+    }
+    if (!_cpuPopover.shown && !_ramPopover.shown) {
+        [self removeDismissMonitors];
     }
     if (_pressureState == DISPATCH_MEMORYPRESSURE_CRITICAL) [self discardPopovers];
     [self schedule];
@@ -1789,7 +1858,7 @@ static NSColor *ColorSecondaryText(void) {
     [self addSettingRow:@"Memory history" key:@"memoryHistory" items:nil to:memCard width:innerW divider:YES];
 
     NSStackView *appCard = [self stackWithSpacing:6];
-    [self addSettingRow:@"Labels" key:@"style" items:@[@"Full", @"Short", @"None", @"Custom"] to:appCard width:innerW divider:NO];
+    [self addSettingRow:@"Labels" key:@"style" items:@[@"Icon", @"Full", @"Short", @"None", @"Custom"] to:appCard width:innerW divider:NO];
     [self addLabelSettingRow:@"CPU label" key:@"cpuLabel" to:appCard width:innerW divider:YES];
     [self addLabelSettingRow:@"Memory label" key:@"memoryLabel" to:appCard width:innerW divider:YES];
     [self addSettingRow:@"Precision" key:@"precision" items:@[@"Integer", @"One decimal"] to:appCard width:innerW divider:YES];
@@ -1911,6 +1980,7 @@ static NSColor *ColorSecondaryText(void) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
     [_timer invalidate];
+    [self removeDismissMonitors];
     [self monitorPressure:NO];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
