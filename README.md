@@ -1,26 +1,26 @@
 # Macstats
 
-*Less overhead. More insight.*
+*ใช้ทรัพยากรน้อย เห็นข้อมูลชัด*
 
-Macstats is a native macOS menu bar utility for CPU and memory. It reads Mach and sysctl counters directly and runs offline in a single process.
+Macstats เป็นแอปบนแถบเมนูของ macOS สำหรับดูการใช้งาน CPU และหน่วยความจำ แอปอ่านค่าจาก Mach และ sysctl โดยตรง และทำงานแบบออฟไลน์ในโปรเซสเดียว
 
-- Overall and per-logical-core CPU utilization
-- Memory breakdown, per-process RAM, native pressure events, and swap
-- Timestamped charts with one-, five-, and fifteen-minute windows
-- Custom menu bar labels and independent module visibility
-- Adaptive refresh, local preferences, and optional Launch at Login
+- ดูการใช้งาน CPU ทั้งระบบและแยกตามคอร์เชิงตรรกะ
+- ดูรายละเอียดหน่วยความจำ ปริมาณ RAM ที่แต่ละโปรเซสใช้ สัญญาณ Memory Pressure จาก macOS และการใช้ swap
+- ดูกราฟย้อนหลังตามเวลาจริงในช่วง 1, 5 หรือ 15 นาที
+- เปลี่ยนป้ายกำกับบนแถบเมนู และตั้งค่าการแสดงผลแยกตามโมดูล
+- ปรับรอบรีเฟรชอัตโนมัติ บันทึกการตั้งค่าบนเครื่อง และเลือกเปิดแอปเมื่อเข้าสู่ระบบได้
 
-## Run locally
+## เปิดใช้งาน
 
-macOS 13 Ventura or later is the deployment target. Apple Silicon has a locally built artifact. Intel and Universal builds are configured and await full build and runtime validation.
+แอปกำหนดเป้าหมายให้รองรับ macOS 13 Ventura ขึ้นไป มีบิลด์ Apple Silicon ที่สร้างไว้บนเครื่องแล้ว ส่วน Intel และ Universal ตั้งค่าการบิลด์ไว้แล้วและยังรอตรวจสอบการบิลด์และการทำงานจริง
 
-On an Apple Silicon Mac, extract `dist/Macstats-arm64.zip` and open `Macstats.app` from Finder in a signed-in desktop session. Open the running app again from Finder to show Settings. The local archive is ad-hoc signed. Distribution to other Macs normally requires Developer ID signing and notarization.
+บนเครื่อง Apple Silicon ให้แตกไฟล์ `dist/Macstats-arm64.zip` แล้วเปิด `Macstats.app` จาก Finder หลังเข้าสู่ระบบ macOS หากต้องการเปิดหน้าตั้งค่า ให้เปิดแอปจาก Finder อีกครั้งขณะที่แอปทำงานอยู่ บิลด์ในเครื่องใช้ลายเซ็นแบบ ad-hoc การแจกจ่ายไปยังเครื่องอื่นโดยทั่วไปต้องเซ็นด้วย Developer ID และผ่านการตรวจรับรองจาก Apple (notarization)
 
-If the status item is hidden, check **System Settings → Menu Bar → Allow in the Menu Bar** on macOS versions that expose this control. [Apple’s Menu Bar settings guide](https://support.apple.com/en-asia/guide/mac-help/mchlad96d366/mac)
+หากไอคอนไม่แสดง ให้ตรวจที่ **การตั้งค่าระบบ → แถบเมนู → อนุญาตในแถบเมนู** บน macOS รุ่นที่มีตัวเลือกนี้ [คู่มือการตั้งค่าแถบเมนูของ Apple](https://support.apple.com/en-asia/guide/mac-help/mchlad96d366/mac)
 
-## Build
+## บิลด์จากซอร์ส
 
-Install stable Rust and Xcode Command Line Tools, then run:
+ติดตั้ง Rust รุ่น stable และ Xcode Command Line Tools แล้วรันคำสั่งต่อไปนี้
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -28,20 +28,20 @@ scripts/build.sh arm64
 scripts/bundle.sh arm64
 ```
 
-Use `x86_64` for Intel or `universal` for both slices. Archives and SHA-256 checksums are written under `dist/`. Set `MACSTATS_BUNDLE_ID` when building a separately distributed fork and keep it stable for preferences and Launch at Login.
+ใช้ `x86_64` สำหรับ Intel หรือ `universal` เพื่อรวมทั้งสองสถาปัตยกรรม สคริปต์จะเขียนไฟล์ ZIP และผลรวมตรวจสอบ SHA-256 ลงใน `dist/` หากแยกโปรเจกต์ไปแจกจ่ายเอง ให้ตั้ง `MACSTATS_BUNDLE_ID` และใช้ค่าเดิมในรุ่นถัดไปเพื่อให้การตั้งค่าและการเปิดแอปเมื่อเข้าสู่ระบบยังทำงานต่อเนื่อง
 
-For Developer ID distribution, set `MACSTATS_SIGN_ID` to an identity available in the keychain. Set `MACSTATS_NOTARY_PROFILE` to a configured `notarytool` profile to submit and staple the bundle. The tag workflow builds downloadable artifacts.
+หากต้องการแจกจ่ายด้วย Developer ID ให้ตั้ง `MACSTATS_SIGN_ID` เป็นชื่อใบรับรองสำหรับเซ็นโค้ดที่อยู่ใน Keychain ตั้ง `MACSTATS_NOTARY_PROFILE` เป็นโปรไฟล์ `notarytool` ที่ตั้งค่าไว้ เพื่อส่งแอปให้ Apple ตรวจและแนบผลรับรองกับตัวแอป เวิร์กโฟลว์ที่ทำงานเมื่อ push tag จะสร้างไฟล์สำหรับดาวน์โหลด
 
-## Development
+## การพัฒนา
 
-The Rust engine owns sampling and bounded history. Native AppKit controls draw the visible interface and schedule work with one coalesced timer. Details are collected on demand.
+Rust ทำหน้าที่เก็บตัวอย่างข้อมูลและจำกัดขนาดประวัติ AppKit แสดงส่วนติดต่อเมื่อเปิดดูและใช้ตัวจับเวลาร่วมตัวเดียวที่ให้ macOS รวมรอบการปลุกได้ แอปเก็บข้อมูลรายละเอียดเมื่อจำเป็น
 
-- [Architecture](docs/architecture.md)
-- [Metric definitions](docs/metrics.md)
-- [Benchmark methodology and results](BENCHMARKS.md)
-- [Validation and known limitations](docs/validation.md)
-- [Contributing](CONTRIBUTING.md)
+- [สถาปัตยกรรม](docs/architecture.md)
+- [นิยามและวิธีคำนวณตัวชี้วัด](docs/metrics.md)
+- [วิธีวัดและผลการทดสอบประสิทธิภาพ](BENCHMARKS.md)
+- [ผลการตรวจสอบและข้อจำกัดที่ทราบ](docs/validation.md)
+- [แนวทางการร่วมพัฒนา](CONTRIBUTING.md)
 
-Preferences are stored in macOS UserDefaults. Metric history stays in memory. Macstats has no analytics, accounts, or runtime network integration.
+แอปเก็บค่าตั้งค่าไว้ใน UserDefaults ของ macOS และเก็บประวัติการวัดไว้ในหน่วยความจำ แอปไม่มีระบบวิเคราะห์พฤติกรรม บัญชีผู้ใช้ หรือการเชื่อมต่อเครือข่ายขณะทำงาน
 
-Released under the [MIT License](LICENSE).
+เผยแพร่ภายใต้ [สัญญาอนุญาต MIT](LICENSE)
