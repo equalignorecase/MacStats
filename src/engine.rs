@@ -1,5 +1,5 @@
-use crate::metrics::{Cpu, Load, Memory, Platform, Swap};
-use crate::processes::{ProcessMemory, Processes};
+use crate::metrics::{Cpu, Load, Memory, Network, NetworkTracker, Platform, Swap};
+use crate::processes::{ProcessCpu, ProcessMemory, Processes};
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 902;
@@ -43,6 +43,15 @@ impl History {
         }
         self.0.push_back(point);
     }
+
+    fn copy_to(&self, out: *mut Point, capacity: usize) -> usize {
+        let count = self.0.len().min(capacity);
+        for (index, point) in self.0.iter().skip(self.0.len() - count).enumerate() {
+            // SAFETY: count does not exceed capacity, and each output point is written once.
+            unsafe { out.add(index).write(*point) };
+        }
+        count
+    }
 }
 
 struct Engine {
@@ -50,8 +59,11 @@ struct Engine {
     cpu: Cpu,
     cores: Vec<Cpu>,
     values: Vec<f64>,
+    network: NetworkTracker,
     cpu_history: History,
     memory_history: History,
+    net_down_history: History,
+    net_up_history: History,
     processes: Processes,
 }
 
@@ -60,11 +72,16 @@ struct Snapshot {
     cpu: Load,
     memory: Memory,
     swap: Swap,
+    network: Network,
+    loadavg: [f64; 3],
+    chip: [u8; 64],
     logical: u32,
     physical: u32,
     cpu_valid: bool,
     memory_valid: bool,
     swap_valid: bool,
+    network_valid: bool,
+    loadavg_valid: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -74,8 +91,11 @@ extern "C" fn ms_create() -> *mut Engine {
         cpu: Cpu::default(),
         cores: Vec::new(),
         values: Vec::new(),
+        network: NetworkTracker::default(),
         cpu_history: History::new(),
         memory_history: History::new(),
+        net_down_history: History::new(),
+        net_up_history: History::new(),
         processes: Processes::default(),
     }))
 }
@@ -93,19 +113,26 @@ unsafe extern "C" fn ms_reset(engine: *mut Engine) {
     engine.cpu = Cpu::default();
     engine.cores.clear();
     engine.values.clear();
+    engine.network.reset();
+    engine.processes.reset_cpu();
     engine.cpu_history.mark_gap();
     engine.memory_history.mark_gap();
+    engine.net_down_history.mark_gap();
+    engine.net_up_history.mark_gap();
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ms_sample(
     engine: *mut Engine,
     cpu: bool,
     memory: bool,
+    network: bool,
     cores: bool,
     swap: bool,
     cpu_history: bool,
     memory_history: bool,
+    network_history: bool,
     time: f64,
     gap: f64,
     out: *mut Snapshot,
@@ -113,9 +140,10 @@ unsafe extern "C" fn ms_sample(
     // SAFETY: The bridge supplies its live engine and an exclusive stack output.
     let engine = unsafe { &mut *engine };
     let mut snapshot = Snapshot {
-        // SAFETY: Snapshot consists entirely of numbers and booleans with valid zero representations.
+        // SAFETY: Snapshot consists entirely of numbers, byte arrays, and booleans with valid zero representations.
         ..unsafe { std::mem::zeroed() }
     };
+    snapshot.chip = engine.platform.chip;
     if cpu {
         snapshot.logical = engine.platform.logical.unwrap_or(0);
         snapshot.physical = engine.platform.physical.unwrap_or(0);
@@ -126,6 +154,10 @@ unsafe extern "C" fn ms_sample(
         {
             snapshot.cpu = load;
             snapshot.cpu_valid = true;
+        }
+        if let Some(avg) = engine.platform.loadavg() {
+            snapshot.loadavg = avg;
+            snapshot.loadavg_valid = true;
         }
     } else {
         engine.cpu = Cpu::default();
@@ -161,6 +193,14 @@ unsafe extern "C" fn ms_sample(
         snapshot.swap = value;
         snapshot.swap_valid = true;
     }
+    if network {
+        if let Some(value) = engine.network.sample(time) {
+            snapshot.network = value;
+            snapshot.network_valid = true;
+        }
+    } else {
+        engine.network.reset();
+    }
     if cpu && cpu_history {
         let value = if snapshot.cpu_valid {
             snapshot.cpu.busy
@@ -180,6 +220,18 @@ unsafe extern "C" fn ms_sample(
         engine.memory_history.add(time, value, gap);
     } else {
         engine.memory_history.0.clear();
+    }
+    if network && network_history {
+        let (down, up) = if snapshot.network_valid {
+            (snapshot.network.down_bps, snapshot.network.up_bps)
+        } else {
+            (f64::NAN, f64::NAN)
+        };
+        engine.net_down_history.add(time, down, gap);
+        engine.net_up_history.add(time, up, gap);
+    } else {
+        engine.net_down_history.0.clear();
+        engine.net_up_history.0.clear();
     }
     // SAFETY: The C caller supplied an aligned, writable Snapshot.
     unsafe { out.write(snapshot) };
@@ -203,6 +255,25 @@ unsafe extern "C" fn ms_processes(engine: *mut Engine, out: *mut *const ProcessM
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn ms_cpu_processes(
+    engine: *mut Engine,
+    time: f64,
+    out: *mut *const ProcessCpu,
+) -> usize {
+    // SAFETY: AppKit owns the engine and samples and reads the borrowed rows on the main thread.
+    let rows = unsafe { &mut *engine }.processes.sample_cpu(time);
+    // SAFETY: AppKit supplies a writable pointer and reads the rows until the next process sample.
+    unsafe { out.write(rows.as_ptr()) };
+    rows.len()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ms_reset_cpu_processes(engine: *mut Engine) {
+    // SAFETY: AppKit owns the engine on the main thread.
+    unsafe { &mut *engine }.processes.reset_cpu();
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ms_history(
     engine: *mut Engine,
     cpu: bool,
@@ -216,12 +287,24 @@ unsafe extern "C" fn ms_history(
     } else {
         &engine.memory_history
     };
-    let count = history.0.len().min(capacity);
-    for (index, point) in history.0.iter().skip(history.0.len() - count).enumerate() {
-        // SAFETY: count does not exceed capacity, and each output point is written once.
-        unsafe { out.add(index).write(*point) };
-    }
-    count
+    history.copy_to(out, capacity)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ms_net_history(
+    engine: *mut Engine,
+    down: bool,
+    out: *mut Point,
+    capacity: usize,
+) -> usize {
+    // SAFETY: The bridge supplies a live engine and capacity writable points.
+    let engine = unsafe { &*engine };
+    let history = if down {
+        &engine.net_down_history
+    } else {
+        &engine.net_up_history
+    };
+    history.copy_to(out, capacity)
 }
 
 #[unsafe(no_mangle)]
@@ -278,6 +361,8 @@ mod tests {
                 true,
                 true,
                 true,
+                true,
+                true,
                 1.0,
                 3.0,
                 snapshot.as_mut_ptr(),
@@ -299,6 +384,8 @@ mod tests {
                 engine,
                 false,
                 false,
+                false,
+                true,
                 true,
                 true,
                 true,
@@ -308,9 +395,15 @@ mod tests {
                 snapshot.as_mut_ptr(),
             );
             let disabled = snapshot.assume_init_read();
-            assert!(!disabled.cpu_valid && !disabled.memory_valid && !disabled.swap_valid);
+            assert!(
+                !disabled.cpu_valid
+                    && !disabled.memory_valid
+                    && !disabled.swap_valid
+                    && !disabled.network_valid
+            );
             assert_eq!(ms_cores(engine, &mut values), 0);
             assert_eq!(ms_history(engine, false, points.as_mut_ptr(), 2), 0);
+            assert_eq!(ms_net_history(engine, true, points.as_mut_ptr(), 2), 0);
             ms_destroy(engine);
         }
     }

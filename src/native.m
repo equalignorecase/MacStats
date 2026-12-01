@@ -2,9 +2,12 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <libproc.h>
 #import <math.h>
+#import <signal.h>
+#import <unistd.h>
 #import "bridge.h"
 
-static const NSInteger kTopProcessCount = 8;
+static const NSInteger kTopRamProcessCount = 8;
+static const NSInteger kTopCpuProcessCount = 6;
 static const CGFloat kPopoverWidth = 304.0;
 static const CGFloat kPopoverContentWidth = 280.0;
 static const CGFloat kCardInnerWidth = 256.0;
@@ -33,7 +36,42 @@ static NSString *FormatBytes(uint64_t bytes) {
     if (bytes >= 1048576ULL) {
         return [NSString stringWithFormat:@"%@ MB", TrimDecimal((double)bytes / 1048576.0, 1)];
     }
-    return [NSString stringWithFormat:@"%.0f KB", (double)bytes / 1024.0];
+    if (bytes >= 1024ULL) {
+        return [NSString stringWithFormat:@"%.0f KB", (double)bytes / 1024.0];
+    }
+    return [NSString stringWithFormat:@"%llu B", (unsigned long long)bytes];
+}
+
+static NSString *FormatSpeed(double bps) {
+    if (!isfinite(bps) || bps < 0.0) return @"0 B/s";
+    if (bps >= 1073741824.0) return [NSString stringWithFormat:@"%@ GB/s", TrimDecimal(bps / 1073741824.0, 2)];
+    if (bps >= 1048576.0) return [NSString stringWithFormat:@"%@ MB/s", TrimDecimal(bps / 1048576.0, 1)];
+    if (bps >= 1024.0) return [NSString stringWithFormat:@"%.0f KB/s", bps / 1024.0];
+    return [NSString stringWithFormat:@"%.0f B/s", bps];
+}
+
+static NSString *FormatCompactSpeed(double bps) {
+    if (!isfinite(bps) || bps < 0.0) return @"0 B/s";
+    if (bps >= 1048576.0) return [NSString stringWithFormat:@"%.1f M/s", bps / 1048576.0];
+    if (bps >= 1024.0) return [NSString stringWithFormat:@"%.0f K/s", bps / 1024.0];
+    return [NSString stringWithFormat:@"%.0f B/s", bps];
+}
+
+static NSString *FormatUptime(double seconds) {
+    long total = (long)MAX(0.0, seconds);
+    long days = total / 86400;
+    long hours = (total % 86400) / 3600;
+    long mins = (total % 3600) / 60;
+    if (days > 0) return [NSString stringWithFormat:@"%ldd %ldh", days, hours];
+    if (hours > 0) return [NSString stringWithFormat:@"%ldh %ldm", hours, mins];
+    return [NSString stringWithFormat:@"%ldm", mins];
+}
+
+static NSString *FormatAgo(double secondsAgo) {
+    long s = (long)llround(MAX(0.0, secondsAgo));
+    if (s <= 1) return @"now";
+    if (s < 60) return [NSString stringWithFormat:@"-%lds", s];
+    return [NSString stringWithFormat:@"-%ldm%lds", s / 60, s % 60];
 }
 
 // MARK: - Design Tokens
@@ -52,6 +90,9 @@ static NSColor *ColorCompressed(void) {
 }
 static NSColor *ColorGreen(void) {
     return [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+}
+static NSColor *ColorPurple(void) {
+    return [NSColor colorWithSRGBRed:0.68 green:0.46 blue:1.00 alpha:1.0];
 }
 static NSColor *ColorYellow(void) {
     return [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
@@ -73,6 +114,34 @@ static NSColor *ColorMutedText(void) {
 }
 static NSColor *ColorSecondaryText(void) {
     return [NSColor colorWithWhite:1.0 alpha:0.82];
+}
+
+// MARK: - Tooltip Drawing Helper
+
+static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
+    if (!text.length) return;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: NSColor.whiteColor,
+    };
+    NSSize ts = [text sizeWithAttributes:attrs];
+    CGFloat padX = 6.0;
+    CGFloat padY = 3.0;
+    CGFloat boxW = ts.width + padX * 2.0;
+    CGFloat boxH = ts.height + padY * 2.0;
+    CGFloat bx = x + 6.0;
+    if (bx + boxW > NSWidth(bounds) - 4.0) bx = x - boxW - 6.0;
+    if (bx < 4.0) bx = 4.0;
+    CGFloat by = NSHeight(bounds) - boxH - 4.0;
+
+    NSRect pill = NSMakeRect(bx, by, boxW, boxH);
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:4.5 yRadius:4.5];
+    [[NSColor colorWithWhite:0.08 alpha:0.88] setFill];
+    [bg fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
+    bg.lineWidth = 0.8;
+    [bg stroke];
+    [text drawAtPoint:NSMakePoint(bx + padX, by + padY) withAttributes:attrs];
 }
 
 // MARK: - Glass Card Container
@@ -189,15 +258,41 @@ static NSColor *ColorSecondaryText(void) {
 }
 @end
 
-// MARK: - Gradient Area History Graph (Shared by CPU & RAM)
+// MARK: - Gradient Area History Graph (CPU & RAM, with Hover Tooltip)
 
 @interface MSAreaGraph : NSView
 @property void *engine;
 @property BOOL cpu;
 @property double duration;
+@property BOOL hovering;
+@property CGFloat hoverX;
 @end
 
 @implementation MSAreaGraph
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                      options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                        owner:self
+                                                     userInfo:nil];
+    [self addTrackingArea:ta];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovering = YES;
+    self.hoverX = [self convertPoint:event.locationInWindow fromView:nil].x;
+    self.needsDisplay = YES;
+}
+- (void)mouseMoved:(NSEvent *)event {
+    self.hovering = YES;
+    self.hoverX = [self convertPoint:event.locationInWindow fromView:nil].x;
+    self.needsDisplay = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovering = NO;
+    self.needsDisplay = YES;
+}
 - (void)drawRect:(NSRect)dirty {
     [super drawRect:dirty];
     NSRect bounds = self.bounds;
@@ -208,7 +303,6 @@ static NSColor *ColorSecondaryText(void) {
     [[NSColor colorWithWhite:0.0 alpha:0.24] setFill];
     NSRectFill(bounds);
 
-    // Subtle dashed horizontal gridlines at 25%, 50%, 75%
     CGFloat dash[2] = {2.0, 3.0};
     [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
     for (int g = 1; g <= 3; g++) {
@@ -229,6 +323,12 @@ static NSColor *ColorSecondaryText(void) {
     NSColor *accent = self.cpu ? ColorCyan() : ColorApp();
     NSGradient *grad = [[NSGradient alloc] initWithStartingColor:[accent colorWithAlphaComponent:0.52]
                                                      endingColor:[accent colorWithAlphaComponent:0.04]];
+
+    BOOL foundHover = NO;
+    CGFloat bestDist = 1e9;
+    NSPoint bestPoint = NSZeroPoint;
+    double bestVal = 0.0;
+    double bestTime = now;
 
     size_t i = 0;
     while (i < count) {
@@ -251,6 +351,18 @@ static NSColor *ColorSecondaryText(void) {
             CGFloat x = (CGFloat)(frac * NSWidth(bounds));
             CGFloat y = (CGFloat)(pct / 100.0 * (NSHeight(bounds) - 2.0)) + 1.0;
             NSPoint p = NSMakePoint(x, y);
+
+            if (self.hovering) {
+                CGFloat d = fabs(x - self.hoverX);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestPoint = p;
+                    bestVal = pct;
+                    bestTime = points[i].time;
+                    foundHover = YES;
+                }
+            }
+
             if (!started) {
                 firstX = x;
                 [area moveToPoint:NSMakePoint(x, 0)];
@@ -283,7 +395,188 @@ static NSColor *ColorSecondaryText(void) {
         }
     }
 
-    // Inner subtle border
+    if (self.hovering && foundHover && bestDist <= 28.0) {
+        [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        NSBezierPath *guide = [NSBezierPath bezierPath];
+        guide.lineWidth = 1.0;
+        [guide moveToPoint:NSMakePoint(bestPoint.x, 0)];
+        [guide lineToPoint:NSMakePoint(bestPoint.x, NSHeight(bounds))];
+        [guide stroke];
+
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(bestPoint.x - 3.5, bestPoint.y - 3.5, 7.0, 7.0)];
+        [accent setFill];
+        [dot fill];
+        [NSColor.whiteColor setStroke];
+        dot.lineWidth = 1.2;
+        [dot stroke];
+
+        NSString *tip = [NSString stringWithFormat:@"%.1f%% · %@", bestVal, FormatAgo(now - bestTime)];
+        DrawGraphTooltip(bounds, bestPoint.x, tip);
+    }
+
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
+    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:7 yRadius:7];
+    border.lineWidth = 1.0;
+    [border stroke];
+
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+// MARK: - Dual-Series Network History Graph (with Hover Tooltip)
+
+@interface MSNetGraph : NSView
+@property void *engine;
+@property double duration;
+@property BOOL hovering;
+@property CGFloat hoverX;
+@end
+
+@implementation MSNetGraph
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                      options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                        owner:self
+                                                     userInfo:nil];
+    [self addTrackingArea:ta];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovering = YES;
+    self.hoverX = [self convertPoint:event.locationInWindow fromView:nil].x;
+    self.needsDisplay = YES;
+}
+- (void)mouseMoved:(NSEvent *)event {
+    self.hovering = YES;
+    self.hoverX = [self convertPoint:event.locationInWindow fromView:nil].x;
+    self.needsDisplay = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovering = NO;
+    self.needsDisplay = YES;
+}
+- (void)drawSeries:(MSPoint *)pts count:(size_t)count start:(double)start maxVal:(double)maxVal color:(NSColor *)color {
+    NSRect bounds = self.bounds;
+    NSGradient *grad = [[NSGradient alloc] initWithStartingColor:[color colorWithAlphaComponent:0.34]
+                                                     endingColor:[color colorWithAlphaComponent:0.02]];
+    size_t i = 0;
+    while (i < count) {
+        while (i < count && (pts[i].time < start || !isfinite(pts[i].value))) i++;
+        if (i >= count) break;
+        NSBezierPath *area = [NSBezierPath bezierPath];
+        NSBezierPath *line = [NSBezierPath bezierPath];
+        CGFloat lastX = 0;
+        BOOL started = NO;
+        while (i < count && pts[i].time >= start && isfinite(pts[i].value)) {
+            double frac = fmax(0.0, fmin(1.0, (pts[i].time - start) / MAX(self.duration, 1.0)));
+            double norm = fmax(0.0, fmin(1.0, pts[i].value / maxVal));
+            CGFloat x = (CGFloat)(frac * NSWidth(bounds));
+            CGFloat y = (CGFloat)(norm * (NSHeight(bounds) - 6.0)) + 2.0;
+            NSPoint p = NSMakePoint(x, y);
+            if (!started) {
+                [area moveToPoint:NSMakePoint(x, 0)];
+                [area lineToPoint:p];
+                [line moveToPoint:p];
+                started = YES;
+            } else {
+                [area lineToPoint:p];
+                [line lineToPoint:p];
+            }
+            lastX = x;
+            i++;
+        }
+        if (started) {
+            [area lineToPoint:NSMakePoint(lastX, 0)];
+            [area closePath];
+            [grad drawInBezierPath:area angle:-90.0];
+            [color setStroke];
+            line.lineWidth = 1.4;
+            line.lineJoinStyle = NSLineJoinStyleRound;
+            [line stroke];
+        }
+    }
+}
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    NSRect bounds = self.bounds;
+    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:7 yRadius:7];
+    [NSGraphicsContext saveGraphicsState];
+    [clip addClip];
+
+    [[NSColor colorWithWhite:0.0 alpha:0.24] setFill];
+    NSRectFill(bounds);
+
+    CGFloat dash[2] = {2.0, 3.0};
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
+    for (int g = 1; g <= 3; g++) {
+        CGFloat y = floor(NSHeight(bounds) * (CGFloat)g / 4.0) + 0.5;
+        NSBezierPath *grid = [NSBezierPath bezierPath];
+        [grid setLineDash:dash count:2 phase:0];
+        grid.lineWidth = 1.0;
+        [grid moveToPoint:NSMakePoint(0, y)];
+        [grid lineToPoint:NSMakePoint(NSWidth(bounds), y)];
+        [grid stroke];
+    }
+
+    MSPoint downPts[902], upPts[902];
+    size_t downCount = ms_net_history(self.engine, true, downPts, 902);
+    size_t upCount = ms_net_history(self.engine, false, upPts, 902);
+    double now = NSProcessInfo.processInfo.systemUptime;
+    double start = now - self.duration;
+
+    double maxVal = 10240.0; // 10 KB/s minimum scale
+    for (size_t i = 0; i < downCount; i++) {
+        if (downPts[i].time >= start && isfinite(downPts[i].value) && downPts[i].value > maxVal) maxVal = downPts[i].value;
+    }
+    for (size_t i = 0; i < upCount; i++) {
+        if (upPts[i].time >= start && isfinite(upPts[i].value) && upPts[i].value > maxVal) maxVal = upPts[i].value;
+    }
+
+    [self drawSeries:downPts count:downCount start:start maxVal:maxVal color:ColorGreen()];
+    [self drawSeries:upPts count:upCount start:start maxVal:maxVal color:ColorPurple()];
+
+    // Top-left scale indicator
+    NSString *scaleText = FormatSpeed(maxVal);
+    NSDictionary *scaleAttrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: ColorMutedText(),
+    };
+    [scaleText drawAtPoint:NSMakePoint(6, NSHeight(bounds) - 14) withAttributes:scaleAttrs];
+
+    if (self.hovering && downCount > 0) {
+        BOOL found = NO;
+        CGFloat bestDist = 1e9;
+        size_t bestIdx = 0;
+        CGFloat bestX = 0;
+        for (size_t i = 0; i < downCount; i++) {
+            if (downPts[i].time < start || !isfinite(downPts[i].value)) continue;
+            double frac = fmax(0.0, fmin(1.0, (downPts[i].time - start) / MAX(self.duration, 1.0)));
+            CGFloat x = (CGFloat)(frac * NSWidth(bounds));
+            CGFloat d = fabs(x - self.hoverX);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+                bestX = x;
+                found = YES;
+            }
+        }
+        if (found && bestDist <= 28.0) {
+            double dVal = downPts[bestIdx].value;
+            double uVal = (bestIdx < upCount && isfinite(upPts[bestIdx].value)) ? upPts[bestIdx].value : 0.0;
+            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+            NSBezierPath *guide = [NSBezierPath bezierPath];
+            guide.lineWidth = 1.0;
+            [guide moveToPoint:NSMakePoint(bestX, 0)];
+            [guide lineToPoint:NSMakePoint(bestX, NSHeight(bounds))];
+            [guide stroke];
+
+            NSString *tip = [NSString stringWithFormat:@"↓%@ ↑%@", FormatCompactSpeed(dVal), FormatCompactSpeed(uVal)];
+            DrawGraphTooltip(bounds, bestX, tip);
+        }
+    }
+
     [[NSColor colorWithWhite:1.0 alpha:0.08] setStroke];
     NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:7 yRadius:7];
     border.lineWidth = 1.0;
@@ -374,7 +667,7 @@ static NSColor *ColorSecondaryText(void) {
 }
 @end
 
-// MARK: - Segmented Donut Ring Gauge (Shared by CPU & RAM)
+// MARK: - Segmented Donut Ring Gauge
 
 @interface MSDonutGauge : NSView
 @property double seg1Ratio;
@@ -482,7 +775,7 @@ static NSColor *ColorSecondaryText(void) {
 // MARK: - Core Mini Progress Bar
 
 @interface MSCoreBar : NSView
-@property double percent; // 0..100
+@property double percent;
 @end
 
 @implementation MSCoreBar
@@ -529,9 +822,11 @@ static NSColor *ColorSecondaryText(void) {
     void *_engine;
     NSStatusItem *_cpuStatus;
     NSStatusItem *_ramStatus;
+    NSStatusItem *_netStatus;
     NSStatusItem *_fallbackStatus;
     NSPopover *_cpuPopover;
     NSPopover *_ramPopover;
+    NSPopover *_netPopover;
     NSTimer *_timer;
     NSWindow *_settings;
     NSUserDefaults *_prefs;
@@ -541,7 +836,9 @@ static NSColor *ColorSecondaryText(void) {
     NSTextField *_cpuUserValue;
     NSTextField *_cpuSystemValue;
     NSTextField *_cpuIdleValue;
-    NSTextField *_cpuCoresMeta;
+    NSTextField *_cpuChipMeta;
+    NSTextField *_cpuUptimeValue;
+    NSTextField *_cpuLoadAvgValue;
     NSView *_cpuHistorySection;
     MSAreaGraph *_cpuHistoryGraph;
     NSView *_coresSection;
@@ -549,6 +846,12 @@ static NSColor *ColorSecondaryText(void) {
     NSScrollView *_coreScroll;
     NSMutableArray<MSCoreBar *> *_coreBars;
     NSMutableArray<NSTextField *> *_corePcts;
+    NSMutableArray<MSProcessRowView *> *_cpuProcRows;
+    NSMutableArray<NSImageView *> *_cpuProcIcons;
+    NSMutableArray<NSTextField *> *_cpuProcNames;
+    NSMutableArray<NSTextField *> *_cpuProcUsages;
+    const MSProcessCpu *_cpuProcessData;
+    NSInteger _cpuProcessCount;
 
     // RAM popover views
     MSPressureGauge *_pressureGauge;
@@ -561,6 +864,8 @@ static NSColor *ColorSecondaryText(void) {
     NSTextField *_wiredValue;
     NSTextField *_compressedValue;
     NSTextField *_freeValue;
+    NSTextField *_cachedValue;
+    MSHoverButton *_purgeButton;
     NSView *_swapRow;
     NSTextField *_swapValue;
     NSMutableArray<MSProcessRowView *> *_processRowViews;
@@ -573,6 +878,16 @@ static NSColor *ColorSecondaryText(void) {
     NSImage *_ramSymbol;
     const MSProcessMemory *_processRows;
     NSInteger _processCount;
+
+    // Network popover views
+    NSTextField *_netDownSpeed;
+    NSTextField *_netUpSpeed;
+    NSView *_netHistorySection;
+    MSNetGraph *_netHistoryGraph;
+    NSTextField *_netIfaceValue;
+    NSTextField *_netIpValue;
+    NSTextField *_netTotalDownValue;
+    NSTextField *_netTotalUpValue;
 
     // Settings views
     NSSwitch *_login;
@@ -596,10 +911,10 @@ static NSColor *ColorSecondaryText(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     _engine = ms_create();
     _prefs = NSUserDefaults.standardUserDefaults;
-    [_prefs registerDefaults:@{@"cpu":@0, @"memory":@0, @"interval":@1, @"adaptive":@YES,
+    [_prefs registerDefaults:@{@"cpu":@0, @"memory":@0, @"network":@0, @"interval":@1, @"adaptive":@YES,
       @"cores":@YES, @"pressure":@YES, @"swap":@YES, @"cpuHistory":@YES, @"memoryHistory":@YES,
-      @"style":@0, @"precision":@0, @"order":@0, @"memoryFormat":@0, @"separator":@YES,
-      @"duration":@1, @"cpuLabel":@"CPU", @"memoryLabel":@"RAM"}];
+      @"networkHistory":@YES, @"style":@0, @"precision":@0, @"order":@0, @"memoryFormat":@0,
+      @"separator":@YES, @"duration":@1, @"cpuLabel":@"CPU", @"memoryLabel":@"RAM"}];
     _lastCpu = _lastMemory = NSIntegerMin;
     _lastOrder = -1;
     _iconCache = [NSMutableDictionary dictionary];
@@ -634,8 +949,8 @@ static NSColor *ColorSecondaryText(void) {
 - (BOOL)option:(NSString *)key { return [self choice:key maximum:1 fallback:0] != 0; }
 - (NSInteger)module:(NSString *)key { return [self choice:key maximum:2 fallback:0]; }
 
-- (NSStatusItem *)createStatusItemWithAction:(SEL)action label:(NSString *)label {
-    NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+- (NSStatusItem *)createStatusItemWithAction:(SEL)action label:(NSString *)label length:(CGFloat)length {
+    NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:length];
     item.button.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium];
     item.button.imagePosition = NSImageLeft;
     item.button.target = self;
@@ -654,37 +969,44 @@ static NSColor *ColorSecondaryText(void) {
 - (void)syncStatusItems {
     BOOL showCpu = [self module:@"cpu"] == 0;
     BOOL showRam = [self module:@"memory"] == 0;
+    BOOL showNet = [self module:@"network"] == 0;
     NSInteger order = [self option:@"order"] ? 1 : 0;
 
     if (showCpu && showRam && _lastOrder != order) {
         [self removeStatusItem:&_cpuStatus];
         [self removeStatusItem:&_ramStatus];
+        [self removeStatusItem:&_netStatus];
     }
     _lastOrder = order;
 
     if (!showCpu) [self removeStatusItem:&_cpuStatus];
     if (!showRam) [self removeStatusItem:&_ramStatus];
+    if (!showNet) [self removeStatusItem:&_netStatus];
 
+    // NSStatusBar inserts new items to the left of existing ones.
+    if (showNet && !_netStatus) {
+        _netStatus = [self createStatusItemWithAction:@selector(toggleNetPopover:) label:@"Macstats Network" length:62.0];
+    }
     if (showCpu && showRam) {
         if (order == 0) {
-            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
-            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
+            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
+            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
         } else {
-            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
-            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
+            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
+            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
         }
     } else {
         if (showCpu && !_cpuStatus) {
-            _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
+            _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
         }
         if (showRam && !_ramStatus) {
-            _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
+            _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
         }
     }
 
-    if (!showCpu && !showRam) {
+    if (!showCpu && !showRam && !showNet) {
         if (!_fallbackStatus) {
-            _fallbackStatus = [self createStatusItemWithAction:@selector(toggleFallback:) label:@"Macstats"];
+            _fallbackStatus = [self createStatusItemWithAction:@selector(toggleFallback:) label:@"Macstats" length:NSVariableStatusItemLength];
             _fallbackStatus.button.title = @"Macstats";
         }
     } else {
@@ -748,15 +1070,18 @@ static NSColor *ColorSecondaryText(void) {
     [self syncStatusItems];
     BOOL cpuOpen = _cpuPopover.shown;
     BOOL ramOpen = _ramPopover.shown;
-    BOOL open = cpuOpen || ramOpen;
-    NSInteger cpu = [self module:@"cpu"], memory = [self module:@"memory"];
+    BOOL netOpen = _netPopover.shown;
+    BOOL open = cpuOpen || ramOpen || netOpen;
+    NSInteger cpu = [self module:@"cpu"], memory = [self module:@"memory"], net = [self module:@"network"];
     [self monitorPressure:!_sleeping && memory != 2 && [self flag:@"pressure"] && (ramOpen || memory == 0)];
     _interval = ms_interval((size_t)[self choice:@"interval" maximum:4 fallback:1], [self flag:@"adaptive"],
         open, NSProcessInfo.processInfo.lowPowerModeEnabled, _inactive);
     if (_sleeping || !_engine) return;
     [self tick:nil];
-    BOOL needsSamples = cpu == 0 || memory == 0 || (cpuOpen && cpu == 1) || (ramOpen && memory == 1) ||
-        (cpu == 1 && [self flag:@"cpuHistory"]) || (memory == 1 && [self flag:@"memoryHistory"]);
+    BOOL needsSamples = cpu == 0 || memory == 0 || net == 0 ||
+        (cpuOpen && cpu == 1) || (ramOpen && memory == 1) || (netOpen && net == 1) ||
+        (cpu == 1 && [self flag:@"cpuHistory"]) || (memory == 1 && [self flag:@"memoryHistory"]) ||
+        (net == 1 && [self flag:@"networkHistory"]);
     if (!needsSamples) return;
     _timer = [NSTimer timerWithTimeInterval:_interval target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     _timer.tolerance = _interval * 0.15;
@@ -774,7 +1099,29 @@ static NSColor *ColorSecondaryText(void) {
     return value.length > 16 ? [value substringWithRange:[value rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 16)]] : value;
 }
 
+- (void)updateNetworkStatus {
+    if ([self module:@"network"] != 0 || !_netStatus) return;
+    NSString *upStr = _snapshot.networkValid ? FormatCompactSpeed(_snapshot.network.upBps) : @"—";
+    NSString *downStr = _snapshot.networkValid ? FormatCompactSpeed(_snapshot.network.downBps) : @"—";
+    NSString *combined = [NSString stringWithFormat:@"↑ %@\n↓ %@", upStr, downStr];
+
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentRight;
+    ps.lineSpacing = 0.0;
+    ps.maximumLineHeight = 9.5;
+    ps.minimumLineHeight = 9.5;
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.0 weight:NSFontWeightMedium],
+        NSParagraphStyleAttributeName: ps,
+    };
+    _netStatus.button.attributedTitle = [[NSAttributedString alloc] initWithString:combined attributes:attrs];
+    [_netStatus.button setAccessibilityLabel:[NSString stringWithFormat:@"Macstats Network, upload %@, download %@", upStr, downStr]];
+}
+
 - (void)updateStatus {
+    [self updateNetworkStatus];
+
     BOOL showCpu = [self module:@"cpu"] == 0;
     BOOL showMemory = [self module:@"memory"] == 0;
     BOOL used = [self option:@"memoryFormat"];
@@ -818,8 +1165,9 @@ static NSColor *ColorSecondaryText(void) {
     (void)timer;
     BOOL cpuOpen = _cpuPopover.shown;
     BOOL ramOpen = _ramPopover.shown;
-    NSInteger cpu = [self module:@"cpu"], memory = [self module:@"memory"];
-    BOOL cpuHistory = [self flag:@"cpuHistory"], memoryHistory = [self flag:@"memoryHistory"];
+    BOOL netOpen = _netPopover.shown;
+    NSInteger cpu = [self module:@"cpu"], memory = [self module:@"memory"], net = [self module:@"network"];
+    BOOL cpuHistory = [self flag:@"cpuHistory"], memoryHistory = [self flag:@"memoryHistory"], netHistory = [self flag:@"networkHistory"];
     double time = NSProcessInfo.processInfo.systemUptime;
     BOOL swap = ramOpen && memory != 2 && [self flag:@"swap"] && time >= _nextSwap;
     Swap previousSwap = _snapshot.swap;
@@ -827,15 +1175,23 @@ static NSColor *ColorSecondaryText(void) {
     ms_sample(_engine,
               cpu == 0 || (cpu == 1 && (cpuOpen || cpuHistory)),
               memory == 0 || (memory == 1 && (ramOpen || memoryHistory)),
+              net == 0 || (net == 1 && (netOpen || netHistory)),
               cpuOpen && [self flag:@"cores"],
-              swap, cpuHistory, memoryHistory, time, _interval * 1.8, &_snapshot);
+              swap, cpuHistory, memoryHistory, netHistory,
+              time, _interval * 1.8, &_snapshot);
     if (swap) _nextSwap = time + 10;
     else { _snapshot.swap = previousSwap; _snapshot.swapValid = previousValid; }
     [self updateStatus];
-    if (cpuOpen) [self updateCpuPopover];
+    if (cpuOpen) {
+        _cpuProcessCount = cpu != 2 ? (NSInteger)ms_cpu_processes(_engine, time, &_cpuProcessData) : 0;
+        [self updateCpuPopover];
+    }
     if (ramOpen) {
         _processCount = memory != 2 ? (NSInteger)ms_processes(_engine, &_processRows) : 0;
         [self updateRamPopover];
+    }
+    if (netOpen) {
+        [self updateNetPopover];
     }
 }
 
@@ -987,10 +1343,58 @@ static NSColor *ColorSecondaryText(void) {
     return row;
 }
 
+- (MSProcessRowView *)makeProcessRowWithIcon:(NSImageView * __strong *)iconOut
+                                        name:(NSTextField * __strong *)nameOut
+                                       usage:(NSTextField * __strong *)usageOut {
+    MSProcessRowView *row = [[MSProcessRowView alloc] initWithFrame:NSZeroRect];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.clickTarget = self;
+    row.clickAction = @selector(processRowClicked:);
+
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    *iconOut = icon;
+
+    NSTextField *name = [NSTextField labelWithString:@""];
+    name.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+    name.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
+    name.lineBreakMode = NSLineBreakByTruncatingTail;
+    name.translatesAutoresizingMaskIntoConstraints = NO;
+    [name setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    *nameOut = name;
+
+    NSTextField *usage = [NSTextField labelWithString:@""];
+    usage.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+    usage.textColor = NSColor.whiteColor;
+    usage.alignment = NSTextAlignmentRight;
+    usage.translatesAutoresizingMaskIntoConstraints = NO;
+    [usage setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    *usageOut = usage;
+
+    [row addSubview:icon];
+    [row addSubview:name];
+    [row addSubview:usage];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [row.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [row.heightAnchor constraintEqualToConstant:20],
+        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:3],
+        [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:15],
+        [icon.heightAnchor constraintEqualToConstant:15],
+        [name.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:7],
+        [name.trailingAnchor constraintLessThanOrEqualToAnchor:usage.leadingAnchor constant:-8],
+        [name.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [usage.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-3],
+        [usage.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    ]];
+    return row;
+}
+
 - (void)openActivityMonitor:(id)sender {
     (void)sender;
-    [_cpuPopover close];
-    [_ramPopover close];
+    [self closePopovers];
     NSURL *url = [NSURL fileURLWithPath:@"/System/Applications/Utilities/Activity Monitor.app"];
     [NSWorkspace.sharedWorkspace openApplicationAtURL:url
                                         configuration:[NSWorkspaceOpenConfiguration configuration]
@@ -1002,6 +1406,9 @@ static NSColor *ColorSecondaryText(void) {
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(showSettings:) keyEquivalent:@","];
     settings.target = self;
     [menu addItem:settings];
+    NSMenuItem *updates = [[NSMenuItem alloc] initWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@""];
+    updates.target = self;
+    [menu addItem:updates];
     NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About Macstats" action:@selector(about:) keyEquivalent:@""];
     about.target = self;
     [menu addItem:about];
@@ -1010,6 +1417,73 @@ static NSColor *ColorSecondaryText(void) {
     quit.target = NSApp;
     [menu addItem:quit];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
+}
+
+// MARK: - Check for Updates (GitHub Releases API)
+
+- (void)checkForUpdates:(id)sender {
+    (void)sender;
+    [self closePopovers];
+    NSURL *url = [NSURL URLWithString:@"https://api.github.com/repos/equalignorecase/MacStats/releases/latest"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:10.0];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"Macstats" forHTTPHeaderField:@"User-Agent"];
+
+    NSString *current = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0.1.0";
+
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp activateIgnoringOtherApps:YES];
+                NSAlert *alert = [[NSAlert alloc] init];
+                alert.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+                if (error || !data) {
+                    alert.alertStyle = NSAlertStyleWarning;
+                    alert.messageText = @"Update Check Failed";
+                    alert.informativeText = error.localizedDescription ?: @"Could not reach GitHub Releases.";
+                    [alert runModal];
+                    return;
+                }
+                NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
+                if (http && http.statusCode != 200) {
+                    alert.alertStyle = NSAlertStyleInformational;
+                    alert.messageText = @"No Release Found";
+                    alert.informativeText = [NSString stringWithFormat:@"GitHub returned status %ld. Current version: v%@.", (long)http.statusCode, current];
+                    [alert runModal];
+                    return;
+                }
+                NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                NSString *tag = [json[@"tag_name"] isKindOfClass:NSString.class] ? json[@"tag_name"] : nil;
+                NSString *htmlUrl = [json[@"html_url"] isKindOfClass:NSString.class]
+                    ? json[@"html_url"]
+                    : @"https://github.com/equalignorecase/MacStats/releases";
+                if (!tag.length) {
+                    alert.messageText = @"Update Check Failed";
+                    alert.informativeText = @"Unexpected response from GitHub.";
+                    [alert runModal];
+                    return;
+                }
+                NSString *latest = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
+                if ([latest compare:current options:NSNumericSearch] == NSOrderedDescending) {
+                    alert.alertStyle = NSAlertStyleInformational;
+                    alert.messageText = [NSString stringWithFormat:@"Macstats %@ is Available", tag];
+                    alert.informativeText = [NSString stringWithFormat:@"You are currently running v%@.", current];
+                    [alert addButtonWithTitle:@"Open Release Page"];
+                    [alert addButtonWithTitle:@"Later"];
+                    if ([alert runModal] == NSAlertFirstButtonReturn) {
+                        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:htmlUrl]];
+                    }
+                } else {
+                    alert.alertStyle = NSAlertStyleInformational;
+                    alert.messageText = @"You're Up to Date";
+                    alert.informativeText = [NSString stringWithFormat:@"Macstats v%@ is the latest version.", current];
+                    [alert runModal];
+                }
+            });
+        }];
+    [task resume];
 }
 
 // MARK: - Process Icon & Actions
@@ -1080,11 +1554,62 @@ static NSColor *ColorSecondaryText(void) {
     copy.representedObject = [NSString stringWithFormat:@"%@ (PID %d)", name, pid];
     [menu addItem:copy];
 
+    if (pid > 1 && pid != getpid() && kill(pid, 0) == 0) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Quit %@", name]
+                                                      action:@selector(quitProcessItem:)
+                                               keyEquivalent:@""];
+        quit.target = self;
+        quit.tag = pid;
+        [menu addItem:quit];
+
+        NSMenuItem *forceQuit = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Force Quit %@", name]
+                                                           action:@selector(forceQuitProcessItem:)
+                                                    keyEquivalent:@""];
+        forceQuit.target = self;
+        forceQuit.tag = pid;
+        [menu addItem:forceQuit];
+    }
+
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(18, 0) inView:row];
 }
 
+- (void)terminatePid:(pid_t)pid force:(BOOL)force {
+    if (pid <= 1 || pid == getpid()) return;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    BOOL sent = NO;
+    if (app) {
+        sent = force ? [app forceTerminate] : [app terminate];
+    }
+    if (!sent) {
+        kill(pid, force ? SIGKILL : SIGTERM);
+    }
+    __weak Macstats *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Macstats *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->_ramPopover.shown) {
+            strongSelf->_processCount = (NSInteger)ms_processes(strongSelf->_engine, &strongSelf->_processRows);
+            [strongSelf updateRamPopover];
+        }
+        if (strongSelf->_cpuPopover.shown) {
+            double t = NSProcessInfo.processInfo.systemUptime;
+            strongSelf->_cpuProcessCount = (NSInteger)ms_cpu_processes(strongSelf->_engine, t, &strongSelf->_cpuProcessData);
+            [strongSelf updateCpuPopover];
+        }
+    });
+}
+
+- (void)quitProcessItem:(NSMenuItem *)item {
+    [self terminatePid:(pid_t)item.tag force:NO];
+}
+
+- (void)forceQuitProcessItem:(NSMenuItem *)item {
+    [self terminatePid:(pid_t)item.tag force:YES];
+}
+
 - (void)activateProcessItem:(NSMenuItem *)item {
-    [_ramPopover close];
+    [self closePopovers];
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)item.tag];
     if (app) [app activateWithOptions:NSApplicationActivateAllWindows];
 }
@@ -1092,7 +1617,7 @@ static NSColor *ColorSecondaryText(void) {
 - (void)revealProcessItem:(NSMenuItem *)item {
     NSString *path = item.representedObject;
     if (!path.length) return;
-    [_ramPopover close];
+    [self closePopovers];
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
 }
 
@@ -1114,14 +1639,14 @@ static NSColor *ColorSecondaryText(void) {
     _cpuPopover.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 
     NSVisualEffectView *canvas = [self makeGlassCanvasWithMaterial:NSVisualEffectMaterialPopover];
-    NSStackView *body = [self stackWithSpacing:10];
+    NSStackView *body = [self stackWithSpacing:9];
     body.edgeInsets = NSEdgeInsetsMake(10, 12, 12, 12);
     body.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 1. Header
     [body addArrangedSubview:[self makeHeaderWithTitle:@"CPU" width:kPopoverContentWidth]];
 
-    // 2. Hero Card: Donut + User/System/Idle breakdown
+    // 2. Hero Card: Donut + User/System/Idle + Chip/Uptime/Load
     _cpuDonut = [[MSDonutGauge alloc] initWithFrame:NSZeroRect];
     _cpuDonut.seg1Color = ColorCyan();
     _cpuDonut.seg2Color = ColorWired();
@@ -1129,26 +1654,34 @@ static NSColor *ColorSecondaryText(void) {
     _cpuDonut.subText = @"LOAD";
     _cpuDonut.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_cpuDonut.widthAnchor constraintEqualToConstant:84],
-        [_cpuDonut.heightAnchor constraintEqualToConstant:84]]];
+        [_cpuDonut.widthAnchor constraintEqualToConstant:82],
+        [_cpuDonut.heightAnchor constraintEqualToConstant:82]]];
 
-    NSStackView *cpuStats = [self stackWithSpacing:6];
-    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"User:" dotColor:ColorCyan() width:154 outValue:&_cpuUserValue]];
-    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"System:" dotColor:ColorWired() width:154 outValue:&_cpuSystemValue]];
-    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"Idle:" dotColor:ColorFree() width:154 outValue:&_cpuIdleValue]];
-    _cpuCoresMeta = [NSTextField labelWithString:@"—"];
-    _cpuCoresMeta.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _cpuCoresMeta.textColor = ColorMutedText();
-    [cpuStats addArrangedSubview:_cpuCoresMeta];
+    NSStackView *cpuStats = [self stackWithSpacing:5];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"User:" dotColor:ColorCyan() width:156 outValue:&_cpuUserValue]];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"System:" dotColor:ColorWired() width:156 outValue:&_cpuSystemValue]];
+    [cpuStats addArrangedSubview:[self makeKeyValueRow:@"Idle:" dotColor:ColorFree() width:156 outValue:&_cpuIdleValue]];
+    _cpuChipMeta = [NSTextField labelWithString:@"—"];
+    _cpuChipMeta.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _cpuChipMeta.textColor = ColorMutedText();
+    _cpuChipMeta.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_cpuChipMeta.widthAnchor constraintLessThanOrEqualToConstant:156].active = YES;
+    [cpuStats addArrangedSubview:_cpuChipMeta];
 
     NSStackView *heroRow = [NSStackView stackViewWithViews:@[_cpuDonut, cpuStats]];
     heroRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     heroRow.alignment = NSLayoutAttributeCenterY;
     heroRow.spacing = 14;
-    [body addArrangedSubview:[self wrapInCard:heroRow padding:NSEdgeInsetsMake(10, 12, 10, 12) width:kPopoverContentWidth]];
+
+    NSStackView *heroStack = [self stackWithSpacing:7];
+    [heroStack addArrangedSubview:heroRow];
+    [heroStack addArrangedSubview:[self makeHairlineWidth:kCardInnerWidth]];
+    [heroStack addArrangedSubview:[self makeKeyValueRow:@"Load avg (1/5/15m):" dotColor:nil width:kCardInnerWidth outValue:&_cpuLoadAvgValue]];
+    [heroStack addArrangedSubview:[self makeKeyValueRow:@"Uptime:" dotColor:nil width:kCardInnerWidth outValue:&_cpuUptimeValue]];
+    [body addArrangedSubview:[self wrapInCard:heroStack padding:NSEdgeInsetsMake(10, 12, 9, 12) width:kPopoverContentWidth]];
 
     // 3. Usage History Card
-    NSStackView *histInner = [self stackWithSpacing:6];
+    NSStackView *histInner = [self stackWithSpacing:5];
     [histInner addArrangedSubview:[self makeSectionLabel:@"USAGE HISTORY"]];
     _cpuHistoryGraph = [[MSAreaGraph alloc] initWithFrame:NSZeroRect];
     _cpuHistoryGraph.engine = _engine;
@@ -1160,14 +1693,14 @@ static NSColor *ColorSecondaryText(void) {
     [histInner addArrangedSubview:_cpuHistoryGraph];
     [NSLayoutConstraint activateConstraints:@[
         [_cpuHistoryGraph.widthAnchor constraintEqualToConstant:kCardInnerWidth],
-        [_cpuHistoryGraph.heightAnchor constraintEqualToConstant:72]]];
-    _cpuHistorySection = [self wrapInCard:histInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+        [_cpuHistoryGraph.heightAnchor constraintEqualToConstant:66]]];
+    _cpuHistorySection = [self wrapInCard:histInner padding:NSEdgeInsetsMake(8, 12, 9, 12) width:kPopoverContentWidth];
     [body addArrangedSubview:_cpuHistorySection];
 
-    // 4. Cores 2-Column Grid Card
-    NSStackView *coresInner = [self stackWithSpacing:6];
+    // 4. Cores 2-Column Grid Card (compact)
+    NSStackView *coresInner = [self stackWithSpacing:5];
     [coresInner addArrangedSubview:[self makeSectionLabel:@"LOGICAL CORES"]];
-    _coreGridRows = [self stackWithSpacing:5];
+    _coreGridRows = [self stackWithSpacing:4];
     _coreGridRows.translatesAutoresizingMaskIntoConstraints = NO;
 
     _coreScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
@@ -1181,11 +1714,49 @@ static NSColor *ColorSecondaryText(void) {
         [_coreGridRows.topAnchor constraintEqualToAnchor:_coreScroll.contentView.topAnchor],
         [_coreGridRows.widthAnchor constraintEqualToAnchor:_coreScroll.contentView.widthAnchor],
         [_coreScroll.widthAnchor constraintEqualToConstant:kCardInnerWidth],
-        [_coreScroll.heightAnchor constraintEqualToConstant:112]]];
+        [_coreScroll.heightAnchor constraintEqualToConstant:80]]];
     [_coreScroll setAccessibilityLabel:@"Logical CPU utilization"];
     [coresInner addArrangedSubview:_coreScroll];
-    _coresSection = [self wrapInCard:coresInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+    _coresSection = [self wrapInCard:coresInner padding:NSEdgeInsetsMake(8, 12, 9, 12) width:kPopoverContentWidth];
     [body addArrangedSubview:_coresSection];
+
+    // 5. Top CPU Processes Card (6 rows)
+    NSStackView *cpuProcInner = [self stackWithSpacing:3];
+    NSView *procHeader = [[NSView alloc] initWithFrame:NSZeroRect];
+    procHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *procTitle = [self makeSectionLabel:@"TOP PROCESSES"];
+    procTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *usageCol = [self makeSectionLabel:@"CPU"];
+    usageCol.alignment = NSTextAlignmentRight;
+    usageCol.translatesAutoresizingMaskIntoConstraints = NO;
+    [procHeader addSubview:procTitle];
+    [procHeader addSubview:usageCol];
+    [NSLayoutConstraint activateConstraints:@[
+        [procHeader.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [procHeader.heightAnchor constraintEqualToConstant:14],
+        [procTitle.leadingAnchor constraintEqualToAnchor:procHeader.leadingAnchor],
+        [procTitle.centerYAnchor constraintEqualToAnchor:procHeader.centerYAnchor],
+        [usageCol.trailingAnchor constraintEqualToAnchor:procHeader.trailingAnchor],
+        [usageCol.centerYAnchor constraintEqualToAnchor:procHeader.centerYAnchor],
+    ]];
+    [cpuProcInner addArrangedSubview:procHeader];
+
+    _cpuProcRows = [NSMutableArray arrayWithCapacity:kTopCpuProcessCount];
+    _cpuProcIcons = [NSMutableArray arrayWithCapacity:kTopCpuProcessCount];
+    _cpuProcNames = [NSMutableArray arrayWithCapacity:kTopCpuProcessCount];
+    _cpuProcUsages = [NSMutableArray arrayWithCapacity:kTopCpuProcessCount];
+    for (NSInteger i = 0; i < kTopCpuProcessCount; i++) {
+        NSImageView *icon = nil;
+        NSTextField *name = nil;
+        NSTextField *usage = nil;
+        MSProcessRowView *row = [self makeProcessRowWithIcon:&icon name:&name usage:&usage];
+        [_cpuProcRows addObject:row];
+        [_cpuProcIcons addObject:icon];
+        [_cpuProcNames addObject:name];
+        [_cpuProcUsages addObject:usage];
+        [cpuProcInner addArrangedSubview:row];
+    }
+    [body addArrangedSubview:[self wrapInCard:cpuProcInner padding:NSEdgeInsetsMake(8, 12, 8, 12) width:kPopoverContentWidth]];
 
     _coreBars = [NSMutableArray array];
     _corePcts = [NSMutableArray array];
@@ -1230,7 +1801,7 @@ static NSColor *ColorSecondaryText(void) {
 
     [NSLayoutConstraint activateConstraints:@[
         [cell.widthAnchor constraintEqualToConstant:122],
-        [cell.heightAnchor constraintEqualToConstant:16],
+        [cell.heightAnchor constraintEqualToConstant:15],
         [lbl.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor],
         [lbl.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
         [lbl.widthAnchor constraintEqualToConstant:24],
@@ -1240,7 +1811,7 @@ static NSColor *ColorSecondaryText(void) {
         [bar.leadingAnchor constraintEqualToAnchor:lbl.trailingAnchor constant:4],
         [bar.trailingAnchor constraintEqualToAnchor:pct.leadingAnchor constant:-5],
         [bar.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
-        [bar.heightAnchor constraintEqualToConstant:5.5],
+        [bar.heightAnchor constraintEqualToConstant:5.0],
     ]];
     return cell;
 }
@@ -1264,12 +1835,19 @@ static NSColor *ColorSecondaryText(void) {
     }
     _cpuDonut.needsDisplay = YES;
 
-    if (_snapshot.physical && _snapshot.logical) {
-        _cpuCoresMeta.stringValue = [NSString stringWithFormat:@"%u physical · %u logical cores",
-            _snapshot.physical, _snapshot.logical];
+    NSString *chip = _snapshot.chip[0] ? [NSString stringWithUTF8String:_snapshot.chip] : nil;
+    if (chip.length && _snapshot.logical) {
+        _cpuChipMeta.stringValue = [NSString stringWithFormat:@"%@ · %u cores", chip, _snapshot.logical];
+    } else if (_snapshot.physical && _snapshot.logical) {
+        _cpuChipMeta.stringValue = [NSString stringWithFormat:@"%uP · %uL cores", _snapshot.physical, _snapshot.logical];
     } else {
-        _cpuCoresMeta.stringValue = @"";
+        _cpuChipMeta.stringValue = @"";
     }
+
+    _cpuLoadAvgValue.stringValue = _snapshot.loadavgValid
+        ? [NSString stringWithFormat:@"%.2f · %.2f · %.2f", _snapshot.loadavg[0], _snapshot.loadavg[1], _snapshot.loadavg[2]]
+        : @"—";
+    _cpuUptimeValue.stringValue = FormatUptime(NSProcessInfo.processInfo.systemUptime);
 
     BOOL showCores = [self flag:@"cores"];
     _coresSection.hidden = !showCores;
@@ -1319,6 +1897,31 @@ static NSColor *ColorSecondaryText(void) {
         }
     }
 
+    NSInteger shown = MIN(_cpuProcessCount, kTopCpuProcessCount);
+    for (NSInteger i = 0; i < kTopCpuProcessCount; i++) {
+        MSProcessRowView *row = _cpuProcRows[(NSUInteger)i];
+        if (i < shown && _cpuProcessData != NULL) {
+            const MSProcessCpu *proc = &_cpuProcessData[i];
+            NSString *name = proc->name[0] ? [NSString stringWithUTF8String:proc->name] : nil;
+            name = name ?: @"Unknown";
+            row.pid = proc->pid;
+            row.processName = name;
+            _cpuProcIcons[(NSUInteger)i].image = [self iconForPid:proc->pid];
+            _cpuProcNames[(NSUInteger)i].stringValue = name;
+            _cpuProcUsages[(NSUInteger)i].stringValue = [NSString stringWithFormat:@"%.1f%%", proc->percent];
+            row.hidden = NO;
+        } else if (i == 0 && shown == 0) {
+            row.pid = 0;
+            row.processName = @"Sampling…";
+            _cpuProcIcons[0].image = _genericIcon;
+            _cpuProcNames[0].stringValue = @"Sampling…";
+            _cpuProcUsages[0].stringValue = @"—";
+            row.hidden = NO;
+        } else {
+            row.hidden = YES;
+        }
+    }
+
     NSInteger duration = [self choice:@"duration" maximum:2 fallback:1];
     double seconds[] = {60, 300, 900};
     _cpuHistorySection.hidden = ![self flag:@"cpuHistory"];
@@ -1343,10 +1946,8 @@ static NSColor *ColorSecondaryText(void) {
     body.edgeInsets = NSEdgeInsetsMake(10, 12, 12, 12);
     body.translatesAutoresizingMaskIntoConstraints = NO;
 
-    // 1. Header bar
     [body addArrangedSubview:[self makeHeaderWithTitle:@"RAM" width:kPopoverContentWidth]];
 
-    // 2. Hero Card: Pressure + Donut
     _pressureGauge = [[MSPressureGauge alloc] initWithFrame:NSZeroRect];
     _pressureGauge.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
@@ -1380,7 +1981,6 @@ static NSColor *ColorSecondaryText(void) {
     ]];
     [body addArrangedSubview:[self wrapInCard:gaugesContainer padding:NSEdgeInsetsMake(8, 12, 8, 12) width:kPopoverContentWidth]];
 
-    // 3. Usage History Card
     NSStackView *historyInner = [self stackWithSpacing:6];
     [historyInner addArrangedSubview:[self makeSectionLabel:@"USAGE HISTORY"]];
     _ramHistoryGraph = [[MSAreaGraph alloc] initWithFrame:NSZeroRect];
@@ -1397,9 +1997,35 @@ static NSColor *ColorSecondaryText(void) {
     _ramHistorySection = [self wrapInCard:historyInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
     [body addArrangedSubview:_ramHistorySection];
 
-    // 4. Details Card
     NSStackView *detailsInner = [self stackWithSpacing:6];
-    [detailsInner addArrangedSubview:[self makeSectionLabel:@"DETAILS"]];
+    NSView *detailsHeader = [[NSView alloc] initWithFrame:NSZeroRect];
+    detailsHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *detailsTitle = [self makeSectionLabel:@"DETAILS"];
+    detailsTitle.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _purgeButton = [[MSHoverButton alloc] initWithFrame:NSZeroRect];
+    _purgeButton.title = @"Purge Cache";
+    _purgeButton.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _purgeButton.bordered = NO;
+    _purgeButton.bezelStyle = NSBezelStyleInline;
+    _purgeButton.contentTintColor = ColorMutedText();
+    _purgeButton.toolTip = @"Run /usr/sbin/purge (requires admin password)";
+    _purgeButton.target = self;
+    _purgeButton.action = @selector(purgeCache:);
+    _purgeButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [detailsHeader addSubview:detailsTitle];
+    [detailsHeader addSubview:_purgeButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [detailsHeader.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [detailsHeader.heightAnchor constraintEqualToConstant:18],
+        [detailsTitle.leadingAnchor constraintEqualToAnchor:detailsHeader.leadingAnchor],
+        [detailsTitle.centerYAnchor constraintEqualToAnchor:detailsHeader.centerYAnchor],
+        [_purgeButton.trailingAnchor constraintEqualToAnchor:detailsHeader.trailingAnchor],
+        [_purgeButton.centerYAnchor constraintEqualToAnchor:detailsHeader.centerYAnchor],
+        [_purgeButton.heightAnchor constraintEqualToConstant:18],
+    ]];
+    [detailsInner addArrangedSubview:detailsHeader];
     [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Used:" dotColor:nil width:kCardInnerWidth outValue:&_usedValue]];
 
     _usageBar = [[MSSegmentedBar alloc] initWithFrame:NSZeroRect];
@@ -1413,11 +2039,11 @@ static NSColor *ColorSecondaryText(void) {
     [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Wired:" dotColor:ColorWired() width:kCardInnerWidth outValue:&_wiredValue]];
     [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Compressed:" dotColor:ColorCompressed() width:kCardInnerWidth outValue:&_compressedValue]];
     [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Free:" dotColor:ColorFree() width:kCardInnerWidth outValue:&_freeValue]];
+    [detailsInner addArrangedSubview:[self makeKeyValueRow:@"Cached Files:" dotColor:nil width:kCardInnerWidth outValue:&_cachedValue]];
     _swapRow = [self makeKeyValueRow:@"Swap:" dotColor:nil width:kCardInnerWidth outValue:&_swapValue];
     [detailsInner addArrangedSubview:_swapRow];
     [body addArrangedSubview:[self wrapInCard:detailsInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth]];
 
-    // 5. Top Processes Card
     NSStackView *procInner = [self stackWithSpacing:4];
     NSView *procHeader = [[NSView alloc] initWithFrame:NSZeroRect];
     procHeader.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1438,53 +2064,16 @@ static NSColor *ColorSecondaryText(void) {
     ]];
     [procInner addArrangedSubview:procHeader];
 
-    _processRowViews = [NSMutableArray arrayWithCapacity:kTopProcessCount];
-    _processIcons = [NSMutableArray arrayWithCapacity:kTopProcessCount];
-    _processNames = [NSMutableArray arrayWithCapacity:kTopProcessCount];
-    _processUsages = [NSMutableArray arrayWithCapacity:kTopProcessCount];
+    _processRowViews = [NSMutableArray arrayWithCapacity:kTopRamProcessCount];
+    _processIcons = [NSMutableArray arrayWithCapacity:kTopRamProcessCount];
+    _processNames = [NSMutableArray arrayWithCapacity:kTopRamProcessCount];
+    _processUsages = [NSMutableArray arrayWithCapacity:kTopRamProcessCount];
 
-    for (NSInteger i = 0; i < kTopProcessCount; i++) {
-        MSProcessRowView *row = [[MSProcessRowView alloc] initWithFrame:NSZeroRect];
-        row.translatesAutoresizingMaskIntoConstraints = NO;
-        row.clickTarget = self;
-        row.clickAction = @selector(processRowClicked:);
-
-        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
-        icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-        icon.translatesAutoresizingMaskIntoConstraints = NO;
-
-        NSTextField *name = [NSTextField labelWithString:@""];
-        name.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
-        name.textColor = [NSColor colorWithWhite:0.93 alpha:1.0];
-        name.lineBreakMode = NSLineBreakByTruncatingTail;
-        name.translatesAutoresizingMaskIntoConstraints = NO;
-        [name setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-        NSTextField *usage = [NSTextField labelWithString:@""];
-        usage.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-        usage.textColor = NSColor.whiteColor;
-        usage.alignment = NSTextAlignmentRight;
-        usage.translatesAutoresizingMaskIntoConstraints = NO;
-        [usage setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-        [row addSubview:icon];
-        [row addSubview:name];
-        [row addSubview:usage];
-
-        [NSLayoutConstraint activateConstraints:@[
-            [row.widthAnchor constraintEqualToConstant:kCardInnerWidth],
-            [row.heightAnchor constraintEqualToConstant:21],
-            [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:3],
-            [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [icon.widthAnchor constraintEqualToConstant:15],
-            [icon.heightAnchor constraintEqualToConstant:15],
-            [name.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:7],
-            [name.trailingAnchor constraintLessThanOrEqualToAnchor:usage.leadingAnchor constant:-8],
-            [name.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [usage.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-3],
-            [usage.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        ]];
-
+    for (NSInteger i = 0; i < kTopRamProcessCount; i++) {
+        NSImageView *icon = nil;
+        NSTextField *name = nil;
+        NSTextField *usage = nil;
+        MSProcessRowView *row = [self makeProcessRowWithIcon:&icon name:&name usage:&usage];
         [_processRowViews addObject:row];
         [_processIcons addObject:icon];
         [_processNames addObject:name];
@@ -1512,6 +2101,29 @@ static NSColor *ColorSecondaryText(void) {
     _pressureGauge.needsDisplay = YES;
 }
 
+- (void)purgeCache:(id)sender {
+    (void)sender;
+    _purgeButton.enabled = NO;
+    _purgeButton.title = @"Purging…";
+    __weak Macstats *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        task.arguments = @[@"-e", @"do shell script \"/usr/sbin/purge\" with administrator privileges"];
+        NSError *err = nil;
+        if ([task launchAndReturnError:&err]) {
+            [task waitUntilExit];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Macstats *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_purgeButton.title = @"Purge Cache";
+            strongSelf->_purgeButton.enabled = YES;
+            [strongSelf tick:nil];
+        });
+    });
+}
+
 - (void)updateRamPopover {
     _pressureGauge.hidden = ![self flag:@"pressure"];
     if (!_pressureGauge.hidden) [self updatePressure];
@@ -1537,11 +2149,12 @@ static NSColor *ColorSecondaryText(void) {
         _usageBar.compressedRatio = compRatio;
         _usageBar.needsDisplay = YES;
 
-        _usedValue.stringValue = FormatBytes(m.used);
+        _usedValue.stringValue = [NSString stringWithFormat:@"%@ / %@", FormatBytes(m.used), FormatBytes(m.total)];
         _appValue.stringValue = FormatBytes(appBytes);
         _wiredValue.stringValue = FormatBytes(m.wired);
         _compressedValue.stringValue = FormatBytes(m.compressed);
         _freeValue.stringValue = FormatBytes(freeBytes);
+        _cachedValue.stringValue = FormatBytes(m.fileBacked);
     } else {
         _ramDonut.centerText = @"—";
         _ramDonut.needsDisplay = YES;
@@ -1550,6 +2163,7 @@ static NSColor *ColorSecondaryText(void) {
         _wiredValue.stringValue = @"—";
         _compressedValue.stringValue = @"—";
         _freeValue.stringValue = @"—";
+        _cachedValue.stringValue = @"—";
     }
 
     _swapRow.hidden = ![self flag:@"swap"];
@@ -1563,8 +2177,8 @@ static NSColor *ColorSecondaryText(void) {
     _ramHistoryGraph.duration = seconds[duration];
     if (!_ramHistorySection.hidden) _ramHistoryGraph.needsDisplay = YES;
 
-    NSInteger shown = MIN(_processCount, kTopProcessCount);
-    for (NSInteger i = 0; i < kTopProcessCount; i++) {
+    NSInteger shown = MIN(_processCount, kTopRamProcessCount);
+    for (NSInteger i = 0; i < kTopRamProcessCount; i++) {
         MSProcessRowView *row = _processRowViews[(NSUInteger)i];
         if (i < shown && _processRows != NULL) {
             const MSProcessMemory *proc = &_processRows[i];
@@ -1585,11 +2199,147 @@ static NSColor *ColorSecondaryText(void) {
     _ramPopover.contentSize = _ramPopover.contentViewController.view.fittingSize;
 }
 
+// MARK: - Network Popover (Dark Frosted Glass)
+
+- (NSView *)makeSpeedBox:(NSString *)title color:(NSColor *)color outValue:(NSTextField * __strong *)outValue {
+    NSStackView *col = [self stackWithSpacing:4];
+    col.alignment = NSLayoutAttributeCenterX;
+
+    NSStackView *hdr = [NSStackView stackViewWithViews:@[]];
+    hdr.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    hdr.spacing = 5;
+    MSColorDot *dot = [[MSColorDot alloc] initWithFrame:NSZeroRect];
+    dot.dotColor = color;
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [dot.widthAnchor constraintEqualToConstant:8],
+        [dot.heightAnchor constraintEqualToConstant:8]]];
+    NSTextField *lbl = [NSTextField labelWithString:title];
+    lbl.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    lbl.textColor = ColorMutedText();
+    [hdr addArrangedSubview:dot];
+    [hdr addArrangedSubview:lbl];
+
+    NSTextField *val = [NSTextField labelWithString:@"0 B/s"];
+    val.font = [NSFont monospacedDigitSystemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    val.textColor = NSColor.whiteColor;
+    val.alignment = NSTextAlignmentCenter;
+    *outValue = val;
+
+    [col addArrangedSubview:hdr];
+    [col addArrangedSubview:val];
+    [col.widthAnchor constraintEqualToConstant:122].active = YES;
+    return col;
+}
+
+- (void)makeNetPopover {
+    _netPopover = [[NSPopover alloc] init];
+    _netPopover.behavior = NSPopoverBehaviorTransient;
+    _netPopover.animates = NO;
+    _netPopover.delegate = self;
+    _netPopover.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+
+    NSVisualEffectView *canvas = [self makeGlassCanvasWithMaterial:NSVisualEffectMaterialPopover];
+    NSStackView *body = [self stackWithSpacing:10];
+    body.edgeInsets = NSEdgeInsetsMake(10, 12, 12, 12);
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [body addArrangedSubview:[self makeHeaderWithTitle:@"Network" width:kPopoverContentWidth]];
+
+    // Hero Card: Download | Upload
+    NSView *downBox = [self makeSpeedBox:@"DOWNLOAD" color:ColorGreen() outValue:&_netDownSpeed];
+    NSView *upBox = [self makeSpeedBox:@"UPLOAD" color:ColorPurple() outValue:&_netUpSpeed];
+    NSBox *vSep = [[NSBox alloc] initWithFrame:NSZeroRect];
+    vSep.boxType = NSBoxCustom;
+    vSep.borderWidth = 0;
+    vSep.fillColor = ColorDivider();
+    vSep.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [vSep.widthAnchor constraintEqualToConstant:1],
+        [vSep.heightAnchor constraintEqualToConstant:36]]];
+
+    NSStackView *heroRow = [NSStackView stackViewWithViews:@[downBox, vSep, upBox]];
+    heroRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    heroRow.alignment = NSLayoutAttributeCenterY;
+    heroRow.spacing = 6;
+    [body addArrangedSubview:[self wrapInCard:heroRow padding:NSEdgeInsetsMake(12, 10, 12, 10) width:kPopoverContentWidth]];
+
+    // Usage History Card
+    NSStackView *histInner = [self stackWithSpacing:6];
+    [histInner addArrangedSubview:[self makeSectionLabel:@"USAGE HISTORY"]];
+    _netHistoryGraph = [[MSNetGraph alloc] initWithFrame:NSZeroRect];
+    _netHistoryGraph.engine = _engine;
+    _netHistoryGraph.translatesAutoresizingMaskIntoConstraints = NO;
+    [_netHistoryGraph setAccessibilityElement:YES];
+    [_netHistoryGraph setAccessibilityRole:NSAccessibilityImageRole];
+    [_netHistoryGraph setAccessibilityLabel:@"Network speed history"];
+    [histInner addArrangedSubview:_netHistoryGraph];
+    [NSLayoutConstraint activateConstraints:@[
+        [_netHistoryGraph.widthAnchor constraintEqualToConstant:kCardInnerWidth],
+        [_netHistoryGraph.heightAnchor constraintEqualToConstant:78]]];
+    _netHistorySection = [self wrapInCard:histInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth];
+    [body addArrangedSubview:_netHistorySection];
+
+    // Details Card
+    NSStackView *detInner = [self stackWithSpacing:6];
+    [detInner addArrangedSubview:[self makeSectionLabel:@"DETAILS"]];
+    [detInner addArrangedSubview:[self makeKeyValueRow:@"Interface:" dotColor:nil width:kCardInnerWidth outValue:&_netIfaceValue]];
+    [detInner addArrangedSubview:[self makeKeyValueRow:@"Local IP:" dotColor:nil width:kCardInnerWidth outValue:&_netIpValue]];
+    [detInner addArrangedSubview:[self makeHairlineWidth:kCardInnerWidth]];
+    [detInner addArrangedSubview:[self makeKeyValueRow:@"Downloaded:" dotColor:ColorGreen() width:kCardInnerWidth outValue:&_netTotalDownValue]];
+    [detInner addArrangedSubview:[self makeKeyValueRow:@"Uploaded:" dotColor:ColorPurple() width:kCardInnerWidth outValue:&_netTotalUpValue]];
+    [body addArrangedSubview:[self wrapInCard:detInner padding:NSEdgeInsetsMake(9, 12, 10, 12) width:kPopoverContentWidth]];
+
+    [canvas addSubview:body];
+    [NSLayoutConstraint activateConstraints:@[
+        [canvas.widthAnchor constraintEqualToConstant:kPopoverWidth],
+        [body.leadingAnchor constraintEqualToAnchor:canvas.leadingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:canvas.trailingAnchor],
+        [body.topAnchor constraintEqualToAnchor:canvas.topAnchor],
+        [body.bottomAnchor constraintEqualToAnchor:canvas.bottomAnchor],
+    ]];
+
+    NSViewController *controller = [[NSViewController alloc] init];
+    controller.view = canvas;
+    _netPopover.contentViewController = controller;
+}
+
+- (void)updateNetPopover {
+    if (_snapshot.networkValid) {
+        Network n = _snapshot.network;
+        _netDownSpeed.stringValue = FormatSpeed(n.downBps);
+        _netUpSpeed.stringValue = FormatSpeed(n.upBps);
+        NSString *iface = n.interface[0] ? [NSString stringWithUTF8String:n.interface] : @"—";
+        NSString *ip = n.localIp[0] ? [NSString stringWithUTF8String:n.localIp] : @"—";
+        _netIfaceValue.stringValue = iface;
+        _netIpValue.stringValue = ip;
+        _netTotalDownValue.stringValue = FormatBytes(n.totalDown);
+        _netTotalUpValue.stringValue = FormatBytes(n.totalUp);
+    } else {
+        _netDownSpeed.stringValue = @"—";
+        _netUpSpeed.stringValue = @"—";
+        _netIfaceValue.stringValue = @"—";
+        _netIpValue.stringValue = @"—";
+        _netTotalDownValue.stringValue = @"—";
+        _netTotalUpValue.stringValue = @"—";
+    }
+
+    NSInteger duration = [self choice:@"duration" maximum:2 fallback:1];
+    double seconds[] = {60, 300, 900};
+    _netHistorySection.hidden = ![self flag:@"networkHistory"];
+    _netHistoryGraph.duration = seconds[duration];
+    if (!_netHistorySection.hidden) _netHistoryGraph.needsDisplay = YES;
+
+    [_netPopover.contentViewController.view layoutSubtreeIfNeeded];
+    _netPopover.contentSize = _netPopover.contentViewController.view.fittingSize;
+}
+
 // MARK: - Popover Toggles & Lifecycle
 
 - (void)closePopovers {
     if (_cpuPopover.shown) [_cpuPopover close];
     if (_ramPopover.shown) [_ramPopover close];
+    if (_netPopover.shown) [_netPopover close];
 }
 
 - (void)installDismissMonitors {
@@ -1635,8 +2385,13 @@ static NSColor *ColorSecondaryText(void) {
 - (void)toggleCpuPopover:(id)sender {
     (void)sender;
     if (_ramPopover.shown) [_ramPopover close];
+    if (_netPopover.shown) [_netPopover close];
     if (_cpuPopover.shown) { [_cpuPopover close]; return; }
     if (!_cpuPopover) [self makeCpuPopover];
+    if ([self module:@"cpu"] != 2) {
+        double t = NSProcessInfo.processInfo.systemUptime;
+        _cpuProcessCount = (NSInteger)ms_cpu_processes(_engine, t, &_cpuProcessData);
+    }
     [self updateCpuPopover];
     [_cpuPopover showRelativeToRect:_cpuStatus.button.bounds ofView:_cpuStatus.button preferredEdge:NSRectEdgeMinY];
     [self installDismissMonitors];
@@ -1646,6 +2401,7 @@ static NSColor *ColorSecondaryText(void) {
 - (void)toggleRamPopover:(id)sender {
     (void)sender;
     if (_cpuPopover.shown) [_cpuPopover close];
+    if (_netPopover.shown) [_netPopover close];
     if (_ramPopover.shown) { [_ramPopover close]; return; }
     if (!_ramPopover) [self makeRamPopover];
     _nextSwap = 0;
@@ -1658,9 +2414,21 @@ static NSColor *ColorSecondaryText(void) {
     [self schedule];
 }
 
+- (void)toggleNetPopover:(id)sender {
+    (void)sender;
+    if (_cpuPopover.shown) [_cpuPopover close];
+    if (_ramPopover.shown) [_ramPopover close];
+    if (_netPopover.shown) { [_netPopover close]; return; }
+    if (!_netPopover) [self makeNetPopover];
+    [self updateNetPopover];
+    [_netPopover showRelativeToRect:_netStatus.button.bounds ofView:_netStatus.button preferredEdge:NSRectEdgeMinY];
+    [self installDismissMonitors];
+    [self schedule];
+}
+
 - (void)toggleFallback:(id)sender {
     (void)sender;
-    if (_cpuPopover.shown || _ramPopover.shown) { [self closePopovers]; return; }
+    if (_cpuPopover.shown || _ramPopover.shown || _netPopover.shown) { [self closePopovers]; return; }
     if ([self module:@"memory"] != 2) {
         if (!_ramPopover) [self makeRamPopover];
         _nextSwap = 0;
@@ -1673,6 +2441,12 @@ static NSColor *ColorSecondaryText(void) {
         if (!_cpuPopover) [self makeCpuPopover];
         [self updateCpuPopover];
         [_cpuPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [self installDismissMonitors];
+        [self schedule];
+    } else if ([self module:@"network"] != 2) {
+        if (!_netPopover) [self makeNetPopover];
+        [self updateNetPopover];
+        [_netPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
         [self installDismissMonitors];
         [self schedule];
     } else {
@@ -1691,9 +2465,14 @@ static NSColor *ColorSecondaryText(void) {
     if (note.object == _ramPopover) {
         _processCount = 0;
         _processRows = NULL;
-        [_iconCache removeAllObjects];
     }
-    if (!_cpuPopover.shown && !_ramPopover.shown) {
+    if (note.object == _cpuPopover) {
+        _cpuProcessCount = 0;
+        _cpuProcessData = NULL;
+        ms_reset_cpu_processes(_engine);
+    }
+    if (!_cpuPopover.shown && !_ramPopover.shown && !_netPopover.shown) {
+        [_iconCache removeAllObjects];
         [self removeDismissMonitors];
     }
     if (_pressureState == DISPATCH_MEMORYPRESSURE_CRITICAL) [self discardPopovers];
@@ -1703,37 +2482,50 @@ static NSColor *ColorSecondaryText(void) {
 - (void)discardPopovers {
     _cpuPopover = nil;
     _cpuDonut = nil;
-    _cpuUserValue = _cpuSystemValue = _cpuIdleValue = _cpuCoresMeta = nil;
+    _cpuUserValue = _cpuSystemValue = _cpuIdleValue = _cpuChipMeta = _cpuUptimeValue = _cpuLoadAvgValue = nil;
     _cpuHistorySection = _coresSection = nil;
     _cpuHistoryGraph = nil;
     _coreGridRows = nil;
     _coreScroll = nil;
     _coreBars = nil;
     _corePcts = nil;
+    _cpuProcRows = nil;
+    _cpuProcIcons = nil;
+    _cpuProcNames = nil;
+    _cpuProcUsages = nil;
+    _cpuProcessData = NULL;
+    _cpuProcessCount = 0;
 
     _ramPopover = nil;
     _pressureGauge = nil;
     _ramDonut = nil;
     _ramHistorySection = nil;
     _ramHistoryGraph = nil;
-    _usedValue = _appValue = _wiredValue = _compressedValue = _freeValue = _swapValue = nil;
+    _usedValue = _appValue = _wiredValue = _compressedValue = _freeValue = _cachedValue = _swapValue = nil;
+    _purgeButton = nil;
     _usageBar = nil;
     _swapRow = nil;
     _processRowViews = nil;
     _processIcons = nil;
     _processNames = nil;
     _processUsages = nil;
-    [_iconCache removeAllObjects];
     _processCount = 0;
     _processRows = NULL;
+
+    _netPopover = nil;
+    _netDownSpeed = _netUpSpeed = nil;
+    _netHistorySection = nil;
+    _netHistoryGraph = nil;
+    _netIfaceValue = _netIpValue = _netTotalDownValue = _netTotalUpValue = nil;
+
+    [_iconCache removeAllObjects];
 }
 
 // MARK: - Settings Window (Dark Frosted Glass Grouped Cards)
 
 - (void)about:(id)sender {
     (void)sender;
-    [_cpuPopover close];
-    [_ramPopover close];
+    [self closePopovers];
     [NSApp activateIgnoringOtherApps:YES];
     [NSApp orderFrontStandardAboutPanel:nil];
 }
@@ -1812,7 +2604,7 @@ static NSColor *ColorSecondaryText(void) {
     const CGFloat innerW = colW - 24.0;
     NSArray *modes = @[@"Enabled", @"Hidden", @"Disabled"];
 
-    // Left column: General + CPU
+    // Left column: General + CPU + Network
     NSStackView *generalCard = [self stackWithSpacing:6];
     _login = [[NSSwitch alloc] initWithFrame:NSZeroRect];
     _login.controlSize = NSControlSizeMini;
@@ -1846,9 +2638,14 @@ static NSColor *ColorSecondaryText(void) {
     [self addSettingRow:@"Per-core details" key:@"cores" items:nil to:cpuCard width:innerW divider:YES];
     [self addSettingRow:@"CPU history" key:@"cpuHistory" items:nil to:cpuCard width:innerW divider:YES];
 
+    NSStackView *netCard = [self stackWithSpacing:6];
+    [self addSettingRow:@"Module" key:@"network" items:modes to:netCard width:innerW divider:NO];
+    [self addSettingRow:@"Network history" key:@"networkHistory" items:nil to:netCard width:innerW divider:YES];
+
     NSStackView *leftCol = [self stackWithSpacing:14];
     [leftCol addArrangedSubview:[self makeSettingsGroup:@"GENERAL" cardStack:generalCard width:colW]];
     [leftCol addArrangedSubview:[self makeSettingsGroup:@"CPU" cardStack:cpuCard width:colW]];
+    [leftCol addArrangedSubview:[self makeSettingsGroup:@"NETWORK" cardStack:netCard width:colW]];
 
     // Right column: Memory + Appearance
     NSStackView *memCard = [self stackWithSpacing:6];
@@ -1916,8 +2713,7 @@ static NSColor *ColorSecondaryText(void) {
 
 - (void)showSettings:(id)sender {
     (void)sender;
-    [_cpuPopover close];
-    [_ramPopover close];
+    [self closePopovers];
     if (!_settings) [self makeSettings];
     [self reloadSettings];
     [self updateLogin];
@@ -1986,6 +2782,7 @@ static NSColor *ColorSecondaryText(void) {
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [self removeStatusItem:&_cpuStatus];
     [self removeStatusItem:&_ramStatus];
+    [self removeStatusItem:&_netStatus];
     [self removeStatusItem:&_fallbackStatus];
     [self discardPopovers];
     ms_destroy(_engine);
