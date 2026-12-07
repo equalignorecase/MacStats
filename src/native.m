@@ -820,10 +820,12 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
 
 @implementation Macstats {
     void *_engine;
-    NSStatusItem *_cpuStatus;
-    NSStatusItem *_ramStatus;
-    NSStatusItem *_netStatus;
-    NSStatusItem *_fallbackStatus;
+    NSStatusItem *_status;
+    NSStackView *_statusStack;
+    NSButton *_cpuBtn;
+    NSButton *_ramBtn;
+    NSButton *_netBtn;
+    NSButton *_fallbackBtn;
     NSPopover *_cpuPopover;
     NSPopover *_ramPopover;
     NSPopover *_netPopover;
@@ -949,69 +951,85 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
 - (BOOL)option:(NSString *)key { return [self choice:key maximum:1 fallback:0] != 0; }
 - (NSInteger)module:(NSString *)key { return [self choice:key maximum:2 fallback:0]; }
 
-- (NSStatusItem *)createStatusItemWithAction:(SEL)action label:(NSString *)label length:(CGFloat)length {
-    NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:length];
-    item.button.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium];
-    item.button.imagePosition = NSImageLeft;
-    item.button.target = self;
-    item.button.action = action;
-    [item.button setAccessibilityLabel:label];
-    return item;
+- (NSButton *)makeStatusButtonWithAction:(SEL)action label:(NSString *)label {
+    NSButton *btn = [[NSButton alloc] initWithFrame:NSZeroRect];
+    btn.bordered = NO;
+    btn.bezelStyle = NSBezelStyleInline;
+    btn.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium];
+    btn.imagePosition = NSImageLeft;
+    btn.target = self;
+    btn.action = action;
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    [btn.heightAnchor constraintEqualToConstant:22.0].active = YES;
+    [btn setAccessibilityLabel:label];
+    return btn;
 }
 
-- (void)removeStatusItem:(NSStatusItem * __strong *)slot {
-    if (*slot) {
-        [NSStatusBar.systemStatusBar removeStatusItem:*slot];
-        *slot = nil;
+- (void)resizeStatusItem {
+    if (!_status || !_statusStack) return;
+    [_statusStack layoutSubtreeIfNeeded];
+    CGFloat w = ceil(_statusStack.fittingSize.width);
+    if (w < 28.0) w = 28.0;
+    if (fabs(_status.length - w) > 0.5) {
+        _status.length = w;
     }
 }
 
+- (void)ensureStatusItem {
+    if (_status) return;
+    _status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    _status.button.title = @"";
+    _status.button.image = nil;
+
+    _statusStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    _statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    _statusStack.alignment = NSLayoutAttributeCenterY;
+    _statusStack.spacing = 10.0;
+    _statusStack.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 4);
+    _statusStack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _cpuBtn = [self makeStatusButtonWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU"];
+    _ramBtn = [self makeStatusButtonWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM"];
+    _netBtn = [self makeStatusButtonWithAction:@selector(toggleNetPopover:) label:@"Macstats Network"];
+    [_netBtn.widthAnchor constraintEqualToConstant:58.0].active = YES;
+    _fallbackBtn = [self makeStatusButtonWithAction:@selector(toggleFallback:) label:@"Macstats"];
+    _fallbackBtn.title = @"Macstats";
+
+    [_status.button addSubview:_statusStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [_statusStack.leadingAnchor constraintEqualToAnchor:_status.button.leadingAnchor],
+        [_statusStack.trailingAnchor constraintEqualToAnchor:_status.button.trailingAnchor],
+        [_statusStack.topAnchor constraintEqualToAnchor:_status.button.topAnchor],
+        [_statusStack.bottomAnchor constraintEqualToAnchor:_status.button.bottomAnchor],
+    ]];
+}
+
 - (void)syncStatusItems {
+    [self ensureStatusItem];
     BOOL showCpu = [self module:@"cpu"] == 0;
     BOOL showRam = [self module:@"memory"] == 0;
     BOOL showNet = [self module:@"network"] == 0;
     NSInteger order = [self option:@"order"] ? 1 : 0;
-
-    if (showCpu && showRam && _lastOrder != order) {
-        [self removeStatusItem:&_cpuStatus];
-        [self removeStatusItem:&_ramStatus];
-        [self removeStatusItem:&_netStatus];
-    }
     _lastOrder = order;
 
-    if (!showCpu) [self removeStatusItem:&_cpuStatus];
-    if (!showRam) [self removeStatusItem:&_ramStatus];
-    if (!showNet) [self removeStatusItem:&_netStatus];
-
-    // NSStatusBar inserts new items to the left of existing ones.
-    if (showNet && !_netStatus) {
-        _netStatus = [self createStatusItemWithAction:@selector(toggleNetPopover:) label:@"Macstats Network" length:62.0];
-    }
-    if (showCpu && showRam) {
-        if (order == 0) {
-            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
-            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
-        } else {
-            if (!_cpuStatus) _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
-            if (!_ramStatus) _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
-        }
-    } else {
-        if (showCpu && !_cpuStatus) {
-            _cpuStatus = [self createStatusItemWithAction:@selector(toggleCpuPopover:) label:@"Macstats CPU" length:NSVariableStatusItemLength];
-        }
-        if (showRam && !_ramStatus) {
-            _ramStatus = [self createStatusItemWithAction:@selector(toggleRamPopover:) label:@"Macstats RAM" length:NSVariableStatusItemLength];
-        }
+    for (NSView *v in [_statusStack.arrangedSubviews copy]) {
+        [_statusStack removeArrangedSubview:v];
+        [v removeFromSuperview];
     }
 
     if (!showCpu && !showRam && !showNet) {
-        if (!_fallbackStatus) {
-            _fallbackStatus = [self createStatusItemWithAction:@selector(toggleFallback:) label:@"Macstats" length:NSVariableStatusItemLength];
-            _fallbackStatus.button.title = @"Macstats";
-        }
+        [_statusStack addArrangedSubview:_fallbackBtn];
     } else {
-        [self removeStatusItem:&_fallbackStatus];
+        if (order == 0) {
+            if (showCpu) [_statusStack addArrangedSubview:_cpuBtn];
+            if (showRam) [_statusStack addArrangedSubview:_ramBtn];
+        } else {
+            if (showRam) [_statusStack addArrangedSubview:_ramBtn];
+            if (showCpu) [_statusStack addArrangedSubview:_cpuBtn];
+        }
+        if (showNet) [_statusStack addArrangedSubview:_netBtn];
     }
+    [self resizeStatusItem];
 }
 
 - (void)power:(NSNotification *)note {
@@ -1100,7 +1118,7 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
 }
 
 - (void)updateNetworkStatus {
-    if ([self module:@"network"] != 0 || !_netStatus) return;
+    if ([self module:@"network"] != 0 || !_netBtn) return;
     NSString *upStr = _snapshot.networkValid ? FormatCompactSpeed(_snapshot.network.upBps) : @"—";
     NSString *downStr = _snapshot.networkValid ? FormatCompactSpeed(_snapshot.network.downBps) : @"—";
     NSString *combined = [NSString stringWithFormat:@"↑ %@\n↓ %@", upStr, downStr];
@@ -1113,10 +1131,11 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
 
     NSDictionary *attrs = @{
         NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: NSColor.labelColor,
         NSParagraphStyleAttributeName: ps,
     };
-    _netStatus.button.attributedTitle = [[NSAttributedString alloc] initWithString:combined attributes:attrs];
-    [_netStatus.button setAccessibilityLabel:[NSString stringWithFormat:@"Macstats Network, upload %@, download %@", upStr, downStr]];
+    _netBtn.attributedTitle = [[NSAttributedString alloc] initWithString:combined attributes:attrs];
+    [_netBtn setAccessibilityLabel:[NSString stringWithFormat:@"Macstats Network, upload %@, download %@", upStr, downStr]];
 }
 
 - (void)updateStatus {
@@ -1139,26 +1158,27 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
     NSString *cpuLabel = @[@"", @"CPU", @"C", @"", [self label:@"cpuLabel" fallback:@"CPU"]][style];
     NSString *memoryLabel = @[@"", @"RAM", @"M", @"", [self label:@"memoryLabel" fallback:@"RAM"]][style];
 
-    if (showCpu && _cpuStatus) {
+    if (showCpu && _cpuBtn) {
         NSString *cpuText = [self percent:_snapshot.cpuValid ? _snapshot.cpu.busy : NAN];
         if (cpuLabel.length) cpuText = [NSString stringWithFormat:@"%@ %@", cpuLabel, cpuText];
         NSImage *img = useIcon ? _cpuSymbol : nil;
-        if (_cpuStatus.button.image != img) _cpuStatus.button.image = img;
-        if (![_cpuStatus.button.title isEqualToString:cpuText]) {
-            _cpuStatus.button.title = cpuText;
-            [_cpuStatus.button setAccessibilityLabel:[@"Macstats CPU " stringByAppendingString:cpuText]];
+        if (_cpuBtn.image != img) _cpuBtn.image = img;
+        if (![_cpuBtn.title isEqualToString:cpuText]) {
+            _cpuBtn.title = cpuText;
+            [_cpuBtn setAccessibilityLabel:[@"Macstats CPU " stringByAppendingString:cpuText]];
         }
     }
-    if (showMemory && _ramStatus) {
+    if (showMemory && _ramBtn) {
         NSString *memoryText = !_snapshot.memoryValid ? @"—" : used ? GiB(_snapshot.memory.used) : [self percent:memory];
         if (memoryLabel.length) memoryText = [NSString stringWithFormat:@"%@ %@", memoryLabel, memoryText];
         NSImage *img = useIcon ? _ramSymbol : nil;
-        if (_ramStatus.button.image != img) _ramStatus.button.image = img;
-        if (![_ramStatus.button.title isEqualToString:memoryText]) {
-            _ramStatus.button.title = memoryText;
-            [_ramStatus.button setAccessibilityLabel:[@"Macstats RAM " stringByAppendingString:memoryText]];
+        if (_ramBtn.image != img) _ramBtn.image = img;
+        if (![_ramBtn.title isEqualToString:memoryText]) {
+            _ramBtn.title = memoryText;
+            [_ramBtn setAccessibilityLabel:[@"Macstats RAM " stringByAppendingString:memoryText]];
         }
     }
+    [self resizeStatusItem];
 }
 
 - (void)tick:(NSTimer *)timer {
@@ -2393,7 +2413,7 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
         _cpuProcessCount = (NSInteger)ms_cpu_processes(_engine, t, &_cpuProcessData);
     }
     [self updateCpuPopover];
-    [_cpuPopover showRelativeToRect:_cpuStatus.button.bounds ofView:_cpuStatus.button preferredEdge:NSRectEdgeMinY];
+    [_cpuPopover showRelativeToRect:_cpuBtn.bounds ofView:_cpuBtn preferredEdge:NSRectEdgeMinY];
     [self installDismissMonitors];
     [self schedule];
 }
@@ -2409,7 +2429,7 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
         _processCount = (NSInteger)ms_processes(_engine, &_processRows);
     }
     [self updateRamPopover];
-    [_ramPopover showRelativeToRect:_ramStatus.button.bounds ofView:_ramStatus.button preferredEdge:NSRectEdgeMinY];
+    [_ramPopover showRelativeToRect:_ramBtn.bounds ofView:_ramBtn preferredEdge:NSRectEdgeMinY];
     [self installDismissMonitors];
     [self schedule];
 }
@@ -2421,7 +2441,7 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
     if (_netPopover.shown) { [_netPopover close]; return; }
     if (!_netPopover) [self makeNetPopover];
     [self updateNetPopover];
-    [_netPopover showRelativeToRect:_netStatus.button.bounds ofView:_netStatus.button preferredEdge:NSRectEdgeMinY];
+    [_netPopover showRelativeToRect:_netBtn.bounds ofView:_netBtn preferredEdge:NSRectEdgeMinY];
     [self installDismissMonitors];
     [self schedule];
 }
@@ -2434,19 +2454,19 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
         _nextSwap = 0;
         _processCount = (NSInteger)ms_processes(_engine, &_processRows);
         [self updateRamPopover];
-        [_ramPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [_ramPopover showRelativeToRect:_fallbackBtn.bounds ofView:_fallbackBtn preferredEdge:NSRectEdgeMinY];
         [self installDismissMonitors];
         [self schedule];
     } else if ([self module:@"cpu"] != 2) {
         if (!_cpuPopover) [self makeCpuPopover];
         [self updateCpuPopover];
-        [_cpuPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [_cpuPopover showRelativeToRect:_fallbackBtn.bounds ofView:_fallbackBtn preferredEdge:NSRectEdgeMinY];
         [self installDismissMonitors];
         [self schedule];
     } else if ([self module:@"network"] != 2) {
         if (!_netPopover) [self makeNetPopover];
         [self updateNetPopover];
-        [_netPopover showRelativeToRect:_fallbackStatus.button.bounds ofView:_fallbackStatus.button preferredEdge:NSRectEdgeMinY];
+        [_netPopover showRelativeToRect:_fallbackBtn.bounds ofView:_fallbackBtn preferredEdge:NSRectEdgeMinY];
         [self installDismissMonitors];
         [self schedule];
     } else {
@@ -2780,10 +2800,10 @@ static void DrawGraphTooltip(NSRect bounds, CGFloat x, NSString *text) {
     [self monitorPressure:NO];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
-    [self removeStatusItem:&_cpuStatus];
-    [self removeStatusItem:&_ramStatus];
-    [self removeStatusItem:&_netStatus];
-    [self removeStatusItem:&_fallbackStatus];
+    if (_status) {
+        [NSStatusBar.systemStatusBar removeStatusItem:_status];
+        _status = nil;
+    }
     [self discardPopovers];
     ms_destroy(_engine);
     _engine = NULL;
